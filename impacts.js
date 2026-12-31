@@ -204,6 +204,7 @@
   function play(e) {
     initRenderer();
     stop(true);
+    window.MeteorSim.limitFov?.(100);   // the replay is drawn on a flat view, so leave the all-sky one
     const hy = horizonY(), f = focalPx();
     // where the burst / impact appears: elevation from altitude and distance
     const elev = Math.atan2(e.altKm, e.obsKm);
@@ -237,6 +238,7 @@
     cv.style.transform = ''; if (sky) sky.style.transform = '';
     caption.classList.remove('show');
     if (!keep) {
+      window.MeteorSim.limitFov?.(null);
       cur = null; card.hidden = true; document.body.classList.remove('impact-on');
       document.querySelectorAll('#impactList button').forEach(b => b.setAttribute('aria-pressed', 'false'));
     }
@@ -285,7 +287,7 @@
     cv.style.transform = transform;
     if (!pass && reduced.matches && sk > 0.3) { ctx.fillStyle = `rgba(255,255,255,${0.06 * sk})`; ctx.fillRect(0, 0, W, H); }
 
-    if (t > c.end) { caption.classList.remove('show'); clear(); cv.style.transform = ''; if (sky) sky.style.transform = ''; raf = 0; return; }
+    if (t > c.end) { window.MeteorSim.limitFov?.(null); caption.classList.remove('show'); clear(); cv.style.transform = ''; if (sky) sky.style.transform = ''; raf = 0; return; }
     raf = requestAnimationFrame(frame);
   }
 

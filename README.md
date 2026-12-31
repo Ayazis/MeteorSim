@@ -18,12 +18,14 @@ python -m http.server 8765
 
 Then open <http://localhost:8765>. Opened from disk, it still works, but with a generated sky in place of the real star map.
 
-**Controls:** pick a place on Earth (presets, latitude/longitude or your own location), a date and time of day, and a speed from pause to 3600×. Drag to look around, scroll or pinch to zoom, shift-click the sky to move the radiant, Space to pause, H to hide the panel, C to toggle the comet, F for fullscreen.
+**Controls:** pick a place on Earth (presets, latitude/longitude or your own location), a date and time of day, and a speed from pause to 3600×. Drag to look around, scroll or pinch to zoom (all the way out for the whole sky), shift-click the sky to move the radiant, Space to pause, H to hide the panel, C to toggle the comet, A for the all-sky view, G to turn the landscape off, P to mark the planets, F for fullscreen.
 
 ## What's modelled
 
 - **The sky:** a real all-sky star map, turned to the horizon of the chosen site using the local sidereal time from the real UTC date and the longitude. It turns with the Earth, faster when you fast-forward. A compass shows where you are looking.
 - **Sun, Moon and twilight:** low-precision ephemerides place the Sun and Moon. The sky brightens through astronomical, nautical and civil twilight into a blue day, and moonlight washes it out; stars and meteors fade with the brighter sky. The Moon is drawn with its phase.
+- **Planets:** Mercury to Neptune stand at their real positions, with their brightness, phase and, for Saturn, ring tilt. Each can be marked, looked up and followed: tonight's arc across the sky with the hours along it, or its wander among the stars with the months along it, retrograde loops included. The "5 nights / s" speed jumps from night to night at the same hour, so you can watch them move.
+- **All-sky view:** up to 100° wide the view is an ordinary perspective. Zoomed out further it bends into a fisheye that fits the whole dome. With the landscape off you can look below the horizon too and zoom out to the full 360° sphere.
 - **Radiants:** each shower's radiant is at its real RA/Dec, so where it stands depends on place and time. The rate scales with the sine of its altitude, as the ZHR does. Scenarios jump to the shower's peak date at the best pre-dawn (or evening) hour for your site. Toward the horizon, stars dim, redden and twinkle more. Faint light loses its colour, as it does for night vision.
 - **Meteors:** each one burns up about 100 km high. Its speed and length on the sky come from the shower's speed, its distance from you and its angle from the radiant. Brightness follows the shower's population index, and fast, bright meteors leave drifting trains. Fireballs shed fragments and light up the landscape.
 - **Light pollution:** a Bortle-class slider (1–9, with an SQM readout) brightens the sky, adds a town's light dome and hides faint stars and meteors, which can bring a storm down to a trickle.
@@ -37,6 +39,7 @@ Then open <http://localhost:8765>. Opened from disk, it still works, but with a 
 
 - `index.html`, `style.css`: the page and the controls.
 - `sim.js`: the simulation (meteors, landscape, comet, controls) and a generated-sky fallback.
+- `planets.js`: where the planets are, how bright and how far (JPL approximate elements, 1800–2050).
 - `skygl.js`: the WebGL2 renderer for the real sky.
 - `assets/starmap_8k.jpg`, `assets/starmap_4k.jpg`: the star map. The 8K version loads on large screens.
 - `assets/sky32k/`, `assets/sky64k/`: the 32K and 64K star maps cut into 512 and 2048 tiles. Only the tiles in view load, once zoomed in past what the coarser map can show; 32K tiles fill in first, then 64K on top. Made with `tools/slice_starmap.py` from NASA's `starmap_2020_32k.exr` and `starmap_2020_64k.exr`.

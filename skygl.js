@@ -10,6 +10,21 @@
 (() => {
   'use strict';
 
+  const SIGHT_LINE = `
+// Screen offset (in focal lengths) -> sight line, for the "general fisheye" r = tan(k*theta)/k:
+// k = 1 is the ordinary rectilinear view, 0.5 stereographic, 0 equidistant. Beyond 180 degrees from
+// the centre there is no sky: outside > 0 there. Mirrors project() / unproject() in sim.js.
+vec3 sightLine(vec2 s, out float outside) {
+  outside = 0.0;
+  if (uCurve > 0.9999) return normalize(uF + uR * s.x + uU * s.y);
+  float r = length(s);
+  float theta = uCurve > 0.0001 ? atan(uCurve * r) / uCurve : r;
+  outside = theta - 3.14159265;
+  theta = min(theta, 3.14159);
+  return normalize(uF * cos(theta) + (uR * s.x + uU * s.y) * (sin(theta) / max(r, 1e-6)));
+}
+`;
+
   const VS = `
 in vec3 position;
 void main() { gl_Position = vec4(position, 1.0); }`;
@@ -18,10 +33,10 @@ void main() { gl_Position = vec4(position, 1.0); }`;
 precision highp float;
 uniform vec3 uF, uR, uU;
 uniform vec2 uRes, uPassSize;
-uniform float uFocal, uAuroraTime, uLat, uActivity;
+uniform float uCurve, uFocal, uAuroraTime, uLat, uActivity;
 uniform float uFoldDepth, uRayContrast, uCurtainHeight, uUpperRed, uPinkFringe, uPinkGlow, uPurpleGlow, uTealTint, uGreenHeight, uRedHeight, uPinkHeight, uPurpleHeight, uFringeHeight;
 out vec4 outColor;
-
+${SIGHT_LINE}
 float noise1(float x) {
   float i = floor(x), f = fract(x);
   vec2 seed = fract(vec2(i, i + 1.0) * 0.1031);
@@ -31,7 +46,8 @@ float noise1(float x) {
 
 void main() {
   vec2 pixel = (gl_FragCoord.xy / uPassSize - 0.5) * uRes;
-  vec3 ray = normalize(uF + uR * pixel.x / uFocal + uU * pixel.y / uFocal);
+  float outside;
+  vec3 ray = sightLine(pixel / uFocal, outside);
   ray.y *= uLat < 0.0 ? -1.0 : 1.0;
   float az = atan(ray.x, ray.y);
   float elevation = asin(clamp(ray.z, -1.0, 1.0));
@@ -89,13 +105,14 @@ uniform sampler2D uAurora;
 uniform float uAuroraVisibility;
 uniform vec2 uRes;
 uniform vec3 uF, uR, uU;
-uniform float uFocal, uLat, uLst, uTime;
+uniform float uCurve, uFocal, uLat, uLst, uTime;
+uniform float uLand;      // 1 = standing on the ground; 0 = no landscape: the bare celestial sphere, no horizon
 uniform float uExposure, uThresh, uStarBoost, uPollution, uHasTex, uDomeAz;
 uniform vec3 uZen, uHor, uDome, uGround;
 uniform vec3 uSunDir, uSunCol, uMoonDir, uMoonCol, uEclPole;
 uniform float uNatural;   // glow around the Sun (twilight, day) and the Moon
 out vec4 outColor;
-
+${SIGHT_LINE}
 const float PI = 3.14159265359;
 
 float hash(vec2 p) {
@@ -129,8 +146,10 @@ vec4 tileLevel(sampler2D map, vec4 grid, vec2 uv, float span) {
 
 void main() {
   vec2 s = (gl_FragCoord.xy - 0.5 * uRes) / uFocal;
-  vec3 d = normalize(uF + uR * s.x + uU * s.y);   // x east, y north, z up
-  float alt = asin(clamp(d.z, -1.0, 1.0));
+  float outside;
+  vec3 d = sightLine(s, outside);   // x east, y north, z up
+  // Without the landscape there is no horizon to haze over: every direction is seen as if high up.
+  float alt = uLand > 0.5 ? asin(clamp(d.z, -1.0, 1.0)) : 1.2;
   float az = atan(d.x, d.y);
   float altd = degrees(alt);
 
@@ -203,7 +222,7 @@ void main() {
     float rip = 0.7 + 0.3 * sin(az * 9.0 + altd * 0.35 + uTime * 0.02) * sin(az * 4.0 - altd * 0.2 - uTime * 0.013);
     float band = exp(-pow((altd - 10.0) / 8.0, 2.0)) * rip + 0.25 * exp(-altd / 30.0);
     float redBand = exp(-pow((altd - 6.0) / 7.0, 2.0)) * (0.8 + 0.2 * sin(az * 3.0 + 1.7));
-    sky += (vec3(0.0016, 0.0065, 0.0026) * band + vec3(0.0040, 0.0008, 0.0005) * redBand) * dark * ext;
+    sky += (vec3(0.0016, 0.0065, 0.0026) * band + vec3(0.0040, 0.0008, 0.0005) * redBand) * dark * ext * uLand;
   }
   // Zodiacal light: sunlight scattered by interplanetary dust in the plane of the planets. A tilted
   // cone along the ecliptic rising from where the Sun has set, fading with distance from the Sun,
@@ -221,7 +240,7 @@ void main() {
   }
   // A town's light dome in one direction, plus general glow all round.
   float toward = 0.5 + 0.5 * cos(az - uDomeAz);
-  sky += uDome * uPollution * exp(-max(altd, 0.0) / 13.0) * (0.3 + 0.7 * toward * toward);
+  sky += uLand * uDome * uPollution * exp(-max(altd, 0.0) / 13.0) * (0.3 + 0.7 * toward * toward);
 
   // Sunlight scattered in the air. Rayleigh (blue, broad, symmetric) plus Mie from aerosols
   // (white, strongly forward: the aureole). The light reaching each patch of sky has crossed a
@@ -240,7 +259,7 @@ void main() {
   // atmosphere, so it keeps the Sun's own colour; the aureole and horizon glow are reddened.
   vec3 rayleigh = phR * (1.0 - viewTrans) / (1.0 - exp(-betaR.b * 0.11)) * vec3(0.30, 0.45, 0.80) * 0.12;
   float aureole = phM * (0.25 + 0.75 * path);
-  float low = exp(-altd / 9.0);
+  float low = uLand * exp(-altd / 9.0);
   vec3 tint = uSunCol * mix(vec3(1.0), sunTrans / max(max(sunTrans.r, sunTrans.g), 1e-3), 0.65);
   sky += uSunCol * rayleigh * smoothstep(-0.10, 0.0, sunAlt);
   sky += tint * (0.9 * exp((cs - 1.0) * 25.0) + aureole * 0.45 + 0.3 * pow(max(cs, 0.0), 5.0)
@@ -249,7 +268,7 @@ void main() {
   // Twilight on the far side: Earth's shadow rises as a blue-grey band above the antisolar
   // horizon, topped by the pink Belt of Venus.
   float tw = smoothstep(-0.12, -0.01, sunAlt) * (1.0 - smoothstep(0.02, 0.10, sunAlt));
-  if (tw > 0.0) {
+  if (tw > 0.0 && uLand > 0.5) {
     float anti = pow(max(-cs, 0.0), 2.0);
     float shadowTop = clamp(-sunAlt, 0.0, 0.2) * 57.3 + 1.5;   // degrees
     float belt = exp(-pow((altd - shadowTop - 3.5) / 3.5, 2.0));
@@ -264,7 +283,7 @@ void main() {
   float phMm = (1.0 - g2) / pow(1.0 + g2 - 2.0 * g * cm, 1.5) * 0.02;
   sky += uMoonCol * (2.5 * exp((cm - 1.0) * 60.0) + 0.6 * pow(max(cm, 0.0), 6.0) + phMm * (0.3 + 0.7 * path));
 
-  if (uAuroraVisibility > 0.0 && alt > 0.0) {
+  if (uAuroraVisibility > 0.0 && d.z > 0.0) {
     vec3 emission = texture(uAurora, gl_FragCoord.xy / uRes).rgb;
     emission *= emission * uAuroraVisibility;
     float luminance = dot(emission, vec3(0.2126, 0.7152, 0.0722));
@@ -276,6 +295,7 @@ void main() {
   vec3 hazeEdge = mix(uGround, sky, 0.45);
   float edge = smoothstep(-0.6, 0.35, altd);
   vec3 col = altd < -0.6 ? uGround : mix(hazeEdge, sky + star, edge);
+  col *= 1.0 - smoothstep(-1.0, 0.5, outside * uFocal);   // the rim of the full sphere
   col = toSrgb(col);
   col += (hash(gl_FragCoord.xy + fract(uTime * 0.37) * 311.0) - 0.5) / 255.0;   // dither away banding
   outColor = vec4(col, 1.0);
@@ -316,7 +336,7 @@ void main() {
     }
 
     const uniforms = { uSky: { value: null }, uRes: { value: new THREE.Vector2() }, uHasTex: { value: 0 } };
-    const inputs = ['F', 'R', 'U', 'focal', 'lat', 'lst', 'time', 'exposure', 'thresh', 'starBoost',
+    const inputs = ['F', 'R', 'U', 'focal', 'curve', 'land', 'lat', 'lst', 'time', 'exposure', 'thresh', 'starBoost',
       'pollution', 'domeAz', 'zen', 'hor', 'dome', 'ground', 'sunDir', 'sunCol', 'moonDir', 'moonCol', 'eclPole', 'natural',
       'activity', 'auroraTime', 'auroraVisibility', 'foldDepth', 'rayContrast', 'curtainHeight', 'upperRed', 'pinkFringe', 'pinkGlow', 'purpleGlow', 'tealTint', 'greenHeight', 'redHeight', 'pinkHeight', 'purpleHeight', 'fringeHeight'];
     const bindings = inputs.map(key => {
@@ -509,9 +529,11 @@ void main() {
       const cells = [];
       for (let j = 0; j <= ny; j++) for (let i = 0; i <= nx; i++) {
         const sx = (i / nx - 0.5) * w / u.focal, sy = (j / ny - 0.5) * h / u.focal;
-        let dx = u.F[0] + u.R[0] * sx + u.U[0] * sy, dy = u.F[1] + u.R[1] * sx + u.U[1] * sy, dz = u.F[2] + u.R[2] * sx + u.U[2] * sy;
-        const n = Math.hypot(dx, dy, dz); dx /= n; dy /= n; dz /= n;
-        if (dz < -0.02) continue;   // below the horizon: the ground covers it
+        const r = Math.hypot(sx, sy), theta = u.curve > 1e-4 ? Math.atan(u.curve * r) / u.curve : r;
+        if (theta > Math.PI) continue;
+        const c = Math.cos(theta), q = r > 1e-9 ? Math.sin(theta) / r : 1;
+        const [dx, dy, dz] = [0, 1, 2].map(i => u.F[i] * c + (u.R[i] * sx + u.U[i] * sy) * q);
+        if (u.land && dz < -0.02) continue;   // below the horizon: the ground covers it
         const dec = Math.asin(Math.max(-1, Math.min(1, sl * dz + cl * dy)));
         const ra = u.lst - Math.atan2(-dx, cl * dz - sl * dy);
         let mu = 0.5 - ra / (2 * Math.PI); mu -= Math.floor(mu);

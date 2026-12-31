@@ -7,9 +7,11 @@
     nebula:  { label: 'Nebula',      color: [248, 180, 210] },
     galaxy:  { label: 'Galaxy',      color: [205, 190, 250] },
     hole:    { label: 'Black hole',  color: [250, 195, 160] },
+    planet:  { label: 'Planet',      color: [255, 226, 186] },
   };
   function category(o) {
     if (o.kind === 'star') return 'star';
+    if (o.kind === 'planet') return 'planet';
     const t = (o.t || '').toLowerCase();
     if (t.includes('black hole')) return 'hole';
     if (t.includes('galaxy')) return 'galaxy';
@@ -186,6 +188,36 @@
     g.fillStyle = '#000'; g.beginPath(); g.arc(cx, cy, 15, 0, Math.PI * 2); g.fill();
   }
 
+  function drawPlanet(g, w, h, o) {
+    const cx = w / 2, cy = h / 2, r = { Jupiter: 34, Saturn: 24, Uranus: 24, Neptune: 24, Venus: 26, Mars: 22 }[o.n] || 18, c = o.rgb;
+    const ring = half => {   // the far half goes behind the globe, the near half in front
+      for (const [k, a, lw] of [[2.15, 0.55, 3], [1.75, 0.8, 6]]) {
+        g.strokeStyle = rgba([222, 200, 150], a); g.lineWidth = lw;
+        g.beginPath(); g.ellipse(cx, cy, r * k, r * k * 0.32, -0.35, half ? 0 : Math.PI, half ? Math.PI : Math.PI * 2); g.stroke();
+      }
+    };
+    g.globalCompositeOperation = 'source-over';
+    if (o.n === 'Saturn') ring(false);
+    g.save();
+    g.beginPath(); g.arc(cx, cy, r, 0, Math.PI * 2); g.clip();
+    g.fillStyle = rgba(c, 1); g.fillRect(cx - r, cy - r, 2 * r, 2 * r);
+    if (o.n === 'Jupiter' || o.n === 'Saturn') {
+      g.translate(cx, cy); g.rotate(-0.1);
+      g.fillStyle = `rgba(150,92,56,${o.n === 'Jupiter' ? 0.5 : 0.22})`;
+      for (const [y, t] of [[-0.62, 0.12], [-0.3, 0.2], [0.14, 0.18], [0.52, 0.12]]) g.fillRect(-r, y * r, 2 * r, t * r);
+      if (o.n === 'Jupiter') { g.fillStyle = 'rgba(196,84,52,0.8)'; g.beginPath(); g.ellipse(r * 0.35, r * 0.36, r * 0.17, r * 0.1, 0, 0, Math.PI * 2); g.fill(); }
+      g.setTransform(2, 0, 0, 2, 0, 0);
+    } else if (o.n === 'Mars') {
+      blob(g, cx - 4, cy + 3, r * 0.6, [110, 50, 30], 0.5);
+      g.fillStyle = 'rgba(255,245,240,0.9)'; g.beginPath(); g.ellipse(cx, cy - r * 0.95, r * 0.4, r * 0.14, 0, 0, Math.PI * 2); g.fill();
+    }
+    const shade = g.createRadialGradient(cx - r * 0.4, cy - r * 0.4, r * 0.2, cx, cy, r * 1.05);
+    shade.addColorStop(0, 'rgba(0,0,0,0)'); shade.addColorStop(1, 'rgba(0,0,0,0.75)');
+    g.fillStyle = shade; g.fillRect(cx - r, cy - r, 2 * r, 2 * r);
+    g.restore();
+    if (o.n === 'Saturn') ring(true);
+  }
+
   const cache = new Map();
   function preview(o) {
     const key = o.n;
@@ -201,7 +233,7 @@
     g.globalCompositeOperation = 'lighter';
     const cat = category(o);
     if (cat === 'nebula' && o.t.toLowerCase().includes('dark')) g.globalCompositeOperation = 'source-over';
-    ({ star: drawStar, cluster: drawCluster, nebula: drawNebula, galaxy: drawGalaxy, hole: drawHole })[cat](g, w, h, o, R);
+    ({ star: drawStar, cluster: drawCluster, nebula: drawNebula, galaxy: drawGalaxy, hole: drawHole, planet: drawPlanet })[cat](g, w, h, o, R);
     const url = cv.toDataURL('image/png');
     cache.set(key, url);
     return url;
