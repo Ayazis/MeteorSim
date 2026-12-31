@@ -15,13 +15,25 @@
 // k = 1 is the ordinary rectilinear view, 0.5 stereographic, 0 equidistant. Beyond 180 degrees from
 // the centre there is no sky: outside > 0 there. Mirrors project() / unproject() in sim.js.
 vec3 sightLine(vec2 s, out float outside) {
-  outside = 0.0;
+  outside = -1.0;
   if (uCurve > 0.9999) return normalize(uF + uR * s.x + uU * s.y);
   float r = length(s);
   float theta = uCurve > 0.0001 ? atan(uCurve * r) / uCurve : r;
   outside = theta - 3.14159265;
   theta = min(theta, 3.14159);
   return normalize(uF * cos(theta) + (uR * s.x + uU * s.y) * (sin(theta) / max(r, 1e-6)));
+}
+// The way back: where direction d lands on the screen, 0..1 across; far outside if the lens can't show it.
+vec2 toScreen(vec3 d) {
+  float c = dot(d, uF);
+  vec2 q = vec2(dot(d, uR), dot(d, uU));
+  if (uCurve > 0.9999) { if (c < 0.05) return vec2(9.0); q /= c; }
+  else {
+    float th = atan(length(q), c);
+    if (uCurve * th > 1.5) return vec2(9.0);
+    q *= (uCurve > 0.0001 ? tan(uCurve * th) / uCurve : th) / max(length(q), 1e-6);
+  }
+  return q * uFocal / uRes + 0.5;
 }
 `;
 
@@ -92,25 +104,20 @@ void main() {
   outColor = vec4(sqrt(clamp(light, 0.0, 1.0)), 1.0);
 }`;
 
-  const FS = `
+  // Shared by everything drawn with the sky's light: the lens, the noise, the air.
+  const SKY_LIB = `
 precision highp float;
-uniform sampler2D uSky;
-uniform sampler2D uTiles;      // atlas of high-resolution tiles (slots of uTileAtlas.y px, each with a 1 px border)
-uniform sampler2D uTileMap0;   // per map tile of each level: 0 = not loaded, else 1 + atlas slot
-uniform sampler2D uTileMap1;
-uniform vec4 uTileGrid0;       // level 0 (e.g. 32K): cols, rows, map width in px, 0 = off
-uniform vec4 uTileGrid1;       // level 1 (e.g. 64K), finer
-uniform vec4 uTileAtlas;       // slots across, slots down, slot size, tile size (px)
-uniform sampler2D uAurora;
-uniform float uAuroraVisibility;
 uniform vec2 uRes;
 uniform vec3 uF, uR, uU;
 uniform float uCurve, uFocal, uLat, uLst, uTime;
 uniform float uLand;      // 1 = standing on the ground; 0 = no landscape: the bare celestial sphere, no horizon
-uniform float uExposure, uThresh, uStarBoost, uPollution, uHasTex, uDomeAz;
+uniform float uPollution, uDomeAz;
 uniform vec3 uZen, uHor, uDome, uGround;
 uniform vec3 uSunDir, uSunCol, uMoonDir, uMoonCol, uEclPole;
 uniform float uNatural;   // glow around the Sun (twilight, day) and the Moon
+uniform vec3 uFlashDir, uFlashCol;   // the brightest passing light: a fireball or an impact
+uniform float uPall;                 // 0..1: dust and soot high up, shutting out the sky
+uniform sampler2D uNoise;            // 256 x 256 random values; green is red one layer of 3D noise further on
 out vec4 outColor;
 ${SIGHT_LINE}
 const float PI = 3.14159265359;
@@ -124,90 +131,29 @@ float airmass(float alt) {
   float a = max(alt, -0.0087);
   return 1.0 / (sin(a) + 0.50572 * pow(degrees(a) + 6.07995, -1.6364));
 }
-vec3 toSrgb(vec3 c) {
-  c = clamp(c, 0.0, 1.0);
-  return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
+float n2(vec2 x) {
+  vec2 p = floor(x), f = fract(x);
+  f = f * f * (3.0 - 2.0 * f);
+  return textureLod(uNoise, (p + f + 0.5) / 256.0, 0.0).g;
+}
+float n3(vec3 x) {
+  vec3 p = floor(x), f = fract(x);
+  f = f * f * (3.0 - 2.0 * f);
+  vec2 rg = textureLod(uNoise, (p.xy + vec2(37.0, 239.0) * p.z + f.xy + 0.5) / 256.0, 0.0).yx;
+  return mix(rg.x, rg.y, f.z);
+}
+// Direct sunlight at the ground: reddened when low, gone below the horizon.
+vec3 sunLight() {
+  float h = asin(clamp(uSunDir.z, -1.0, 1.0));
+  return exp(-vec3(0.30, 0.62, 1.30) * 0.085 * min(airmass(h), 38.0)) * 1.8 * smoothstep(-0.018, 0.09, h);
 }
 
-// One tile level: its colour at uv (rgb) and how much it should count (a). The tiles have no
-// mipmaps, so they fade in only once one tile pixel covers about a screen pixel or more.
-vec4 tileLevel(sampler2D map, vec4 grid, vec2 uv, float span) {
-  if (grid.w < 0.5) return vec4(0.0);
-  float w = 1.0 - smoothstep(1.0, 2.0, span * grid.z);   // span * width: tile pixels per screen pixel
-  if (w <= 0.0) return vec4(0.0);
-  ivec2 cell = ivec2(min(uv * grid.xy, grid.xy - 1.0));
-  float slot = texelFetch(map, cell, 0).r * 255.0 - 1.0;
-  if (slot < -0.5) return vec4(0.0);
-  vec2 local = uv * grid.xy - vec2(cell);
-  vec2 sxy = vec2(mod(slot, uTileAtlas.x), floor(slot / uTileAtlas.x));
-  vec2 auv = (sxy * uTileAtlas.z + 1.0 + local * uTileAtlas.w) / (uTileAtlas.xy * uTileAtlas.z);
-  return vec4(textureLod(uTiles, auv, 0.0).rgb, w);
-}
-
-void main() {
-  vec2 s = (gl_FragCoord.xy - 0.5 * uRes) / uFocal;
-  float outside;
-  vec3 d = sightLine(s, outside);   // x east, y north, z up
+// The light of the air itself in direction d, everything but the stars and what drifts in it.
+vec3 atmosphere(vec3 d) {
   // Without the landscape there is no horizon to haze over: every direction is seen as if high up.
   float alt = uLand > 0.5 ? asin(clamp(d.z, -1.0, 1.0)) : 1.2;
   float az = atan(d.x, d.y);
   float altd = degrees(alt);
-
-  vec3 star = vec3(0.0);
-  if (uHasTex > 0.5) {
-    // horizon -> equator
-    float sl = sin(uLat), cl = cos(uLat);
-    float dec = asin(clamp(sl * d.z + cl * d.y, -1.0, 1.0));
-    float ha = atan(-d.x, cl * d.z - sl * d.y);
-    float ra = uLst - ha;
-    vec2 uv = vec2(fract(0.5 - ra / (2.0 * PI)), 0.5 - dec / PI);
-
-    // Gradients that don't jump at the map's wrap-around seam.
-    float u2 = fract(uv.x + 0.5);
-    vec2 gx = vec2(dFdx(uv.x), dFdx(uv.y)), gy = vec2(dFdy(uv.x), dFdy(uv.y));
-    float gx2 = dFdx(u2), gy2 = dFdy(u2);
-    if (abs(gx2) < abs(gx.x)) gx.x = gx2;
-    if (abs(gy2) < abs(gy.x)) gy.x = gy2;
-
-    vec3 base = textureGrad(uSky, uv, gx, gy).rgb;
-    // Stars are points: when the map is shrunk they get averaged away. A sharper sample
-    // brings back what stands out from the smooth Milky Way without brightening the Milky Way.
-    vec3 sharp = textureGrad(uSky, uv, gx * 0.35, gy * 0.35).rgb;
-
-    // Zoomed in far enough, the high-resolution tiles take over where they have loaded,
-    // the finer level over the coarser one.
-    float span = max(length(gx), length(gy));   // map widths per screen pixel
-    for (int level = 0; level < 2; level++) {
-      vec4 t = level == 0 ? tileLevel(uTileMap0, uTileGrid0, uv, span) : tileLevel(uTileMap1, uTileGrid1, uv, span);
-      base = mix(base, t.rgb, t.a);
-      sharp = mix(sharp, t.rgb, t.a);
-    }
-    vec3 pts = max(sharp - base, 0.0);
-
-    // Scintillation: every star flickers on its own, more so low in the sky.
-    float am = airmass(alt);
-    vec2 cell = floor(uv * vec2(2048.0, 1024.0));
-    float low = clamp((am - 1.0) / 5.0, 0.0, 1.0);
-    float amp = 0.1 + 0.45 * low;
-    float fq = 6.0 + 9.0 * hash(cell + 7.3), ph = 6.2831 * hash(cell);
-    float tw = 1.0 + amp * 0.6 * (sin(uTime * fq + ph) + 0.6 * sin(uTime * fq * 1.73 + ph * 2.0));
-    // Low down, each colour scintillates on its own, so bright stars flash red, green and blue.
-    vec3 chroma = 1.0 + low * 0.5 * vec3(sin(uTime * fq * 2.1 + ph * 3.0), sin(uTime * fq * 2.6 + ph * 5.0), sin(uTime * fq * 3.1 + ph * 7.0));
-    star = base + pts * uStarBoost * tw * chroma;
-
-    // Light pollution: the faint end sinks into the bright sky.
-    star = max(star - uThresh, 0.0);
-
-    // Night vision is colour-blind for faint light and shifts it toward blue.
-    float L = dot(star, vec3(0.2126, 0.7152, 0.0722));
-    float sat = smoothstep(0.02, 0.35, L);
-    star = mix(L * vec3(0.84, 0.95, 1.14), star, 0.2 + 0.8 * sat);
-
-    // Extinction: dimmer and redder through more air.
-    star *= pow(vec3(10.0), -0.4 * vec3(0.13, 0.2, 0.34) * (am - 1.0));
-    star *= uExposure;
-  }
-
   // The sky itself. Brightness grows with the column of air looked through, so blend by
   // optical path (airmass) rather than by angle: a smooth gradient that brightens fast near the horizon.
   float altc = max(alt, 0.0);
@@ -283,22 +229,188 @@ void main() {
   float phMm = (1.0 - g2) / pow(1.0 + g2 - 2.0 * g * cm, 1.5) * 0.02;
   sky += uMoonCol * (2.5 * exp((cm - 1.0) * 60.0) + 0.6 * pow(max(cm, 0.0), 6.0) + phMm * (0.3 + 0.7 * path));
 
+  // A fireball lights the air: blue-white all over, a bright haze close round it.
+  float cf = dot(d, uFlashDir);
+  sky += uFlashCol * (vec3(0.010, 0.013, 0.020) * (1.0 + cf * cf) * (0.6 + 1.6 * path)
+       + 0.022 * exp((cf - 1.0) * 14.0) + 0.05 * exp((cf - 1.0) * 260.0));
+  // Dust: the light goes out of the sky, what is left turns brown.
+  sky *= mix(vec3(1.0), vec3(0.20, 0.13, 0.09), uPall);
+  // Extinction of whatever lies behind the haze near the horizon: a little dimmer and warmer.
+  sky *= mix(vec3(1.0), vec3(1.0, 0.93, 0.82), (1.0 - smoothstep(0.0, 6.0, altd)) * 0.5);
+  return sky;
+}
+`;
+
+  const FS = `${SKY_LIB}
+uniform sampler2D uSky;
+uniform sampler2D uTiles;      // atlas of high-resolution tiles (slots of uTileAtlas.y px, each with a 1 px border)
+uniform sampler2D uTileMap0;   // per map tile of each level: 0 = not loaded, else 1 + atlas slot
+uniform sampler2D uTileMap1;
+uniform vec4 uTileGrid0;       // level 0 (e.g. 32K): cols, rows, map width in px, 0 = off
+uniform vec4 uTileGrid1;       // level 1 (e.g. 64K), finer
+uniform vec4 uTileAtlas;       // slots across, slots down, slot size, tile size (px)
+uniform sampler2D uAurora;
+uniform float uAuroraVisibility;
+uniform float uExposure, uThresh, uStarBoost, uHasTex, uCirrus;
+
+// One tile level: its colour at uv (rgb) and how much it should count (a). The tiles have no
+// mipmaps, so they fade in only once one tile pixel covers about a screen pixel or more.
+vec4 tileLevel(sampler2D map, vec4 grid, vec2 uv, float span) {
+  if (grid.w < 0.5) return vec4(0.0);
+  float w = 1.0 - smoothstep(1.0, 2.0, span * grid.z);   // span * width: tile pixels per screen pixel
+  if (w <= 0.0) return vec4(0.0);
+  ivec2 cell = ivec2(min(uv * grid.xy, grid.xy - 1.0));
+  float slot = texelFetch(map, cell, 0).r * 255.0 - 1.0;
+  if (slot < -0.5) return vec4(0.0);
+  vec2 local = uv * grid.xy - vec2(cell);
+  vec2 sxy = vec2(mod(slot, uTileAtlas.x), floor(slot / uTileAtlas.x));
+  vec2 auv = (sxy * uTileAtlas.z + 1.0 + local * uTileAtlas.w) / (uTileAtlas.xy * uTileAtlas.z);
+  return vec4(textureLod(uTiles, auv, 0.0).rgb, w);
+}
+
+void main() {
+  float outside;
+  vec3 d = sightLine((gl_FragCoord.xy - 0.5 * uRes) / uFocal, outside);   // x east, y north, z up
+  float alt = uLand > 0.5 ? asin(clamp(d.z, -1.0, 1.0)) : 1.2;
+  float altd = degrees(alt);
+
+  vec3 star = vec3(0.0);
+  if (uHasTex > 0.5) {
+    // horizon -> equator
+    float sl = sin(uLat), cl = cos(uLat);
+    float dec = asin(clamp(sl * d.z + cl * d.y, -1.0, 1.0));
+    float ha = atan(-d.x, cl * d.z - sl * d.y);
+    float ra = uLst - ha;
+    vec2 uv = vec2(fract(0.5 - ra / (2.0 * PI)), 0.5 - dec / PI);
+
+    // Gradients that don't jump at the map's wrap-around seam.
+    float u2 = fract(uv.x + 0.5);
+    vec2 gx = vec2(dFdx(uv.x), dFdx(uv.y)), gy = vec2(dFdy(uv.x), dFdy(uv.y));
+    float gx2 = dFdx(u2), gy2 = dFdy(u2);
+    if (abs(gx2) < abs(gx.x)) gx.x = gx2;
+    if (abs(gy2) < abs(gy.x)) gy.x = gy2;
+
+    vec3 base = textureGrad(uSky, uv, gx, gy).rgb;
+    // Stars are points: when the map is shrunk they get averaged away. A sharper sample
+    // brings back what stands out from the smooth Milky Way without brightening the Milky Way.
+    vec3 sharp = textureGrad(uSky, uv, gx * 0.35, gy * 0.35).rgb;
+
+    // Zoomed in far enough, the high-resolution tiles take over where they have loaded,
+    // the finer level over the coarser one.
+    float span = max(length(gx), length(gy));   // map widths per screen pixel
+    for (int level = 0; level < 2; level++) {
+      vec4 t = level == 0 ? tileLevel(uTileMap0, uTileGrid0, uv, span) : tileLevel(uTileMap1, uTileGrid1, uv, span);
+      base = mix(base, t.rgb, t.a);
+      sharp = mix(sharp, t.rgb, t.a);
+    }
+    vec3 pts = max(sharp - base, 0.0);
+
+    // Scintillation: every star flickers on its own, more so low in the sky.
+    float am = airmass(alt);
+    vec2 cell = floor(uv * vec2(2048.0, 1024.0));
+    float low = clamp((am - 1.0) / 5.0, 0.0, 1.0);
+    float amp = 0.1 + 0.45 * low;
+    float fq = 6.0 + 9.0 * hash(cell + 7.3), ph = 6.2831 * hash(cell);
+    float tw = 1.0 + amp * 0.6 * (sin(uTime * fq + ph) + 0.6 * sin(uTime * fq * 1.73 + ph * 2.0));
+    // Low down, each colour scintillates on its own, so bright stars flash red, green and blue.
+    vec3 chroma = 1.0 + low * 0.5 * vec3(sin(uTime * fq * 2.1 + ph * 3.0), sin(uTime * fq * 2.6 + ph * 5.0), sin(uTime * fq * 3.1 + ph * 7.0));
+    star = base + pts * uStarBoost * tw * chroma;
+
+    // Light pollution: the faint end sinks into the bright sky.
+    star = max(star - uThresh, 0.0);
+
+    // Night vision is colour-blind for faint light and shifts it toward blue.
+    float L = dot(star, vec3(0.2126, 0.7152, 0.0722));
+    float sat = smoothstep(0.02, 0.35, L);
+    star = mix(L * vec3(0.84, 0.95, 1.14), star, 0.2 + 0.8 * sat);
+
+    // Extinction: dimmer and redder through more air.
+    star *= pow(vec3(10.0), -0.4 * vec3(0.13, 0.2, 0.34) * (am - 1.0));
+    star *= uExposure;
+  }
+
+  vec3 sky = atmosphere(d);
+
   if (uAuroraVisibility > 0.0 && d.z > 0.0) {
     vec3 emission = texture(uAurora, gl_FragCoord.xy / uRes).rgb;
     emission *= emission * uAuroraVisibility;
     float luminance = dot(emission, vec3(0.2126, 0.7152, 0.0722));
     sky += mix(vec3(luminance), emission, smoothstep(0.0003, 0.014, luminance));
   }
-  // Extinction of whatever lies behind the haze near the horizon: a little dimmer and warmer.
-  sky *= mix(vec3(1.0), vec3(1.0, 0.93, 0.82), (1.0 - smoothstep(0.0, 6.0, altd)) * 0.5);
+  // The Sun's disc, far brighter than the screen can show; the bloom and the film do the rest.
+  float cs = dot(d, uSunDir), size = max(0.00466, 0.9 / uFocal);
+  float off = acos(clamp(cs, -1.0, 1.0));
+  vec3 sunDisc = exp(-vec3(0.30, 0.62, 1.30) * 0.085 * (uLand > 0.5 ? min(airmass(alt), 38.0) : 1.0)) * 60.0;
+  sky += sunDisc * (1.0 - smoothstep(size * 0.92, size * 1.06, off)) * (1.0 - uPall) * (uLand > 0.5 || uSunDir.z > 0.0 ? 1.0 : 0.25);
+  // High ice cloud: thin combed streaks, lit through from behind.
+  if (uCirrus > 0.0 && d.z > 0.015) {
+    vec2 q = d.xy / (d.z + 0.06);
+    vec2 w = mat2(0.62, 0.78, -0.78, 0.62) * q + 0.9 * vec2(n2(q * 0.8), n2(q * 0.8 + 9.0)) + 0.3 * vec2(n2(q * 2.3 + 2.0), n2(q * 2.3 + 5.0));
+    float n = n2(w * vec2(0.7, 1.1)) * 0.40 + n2(w * vec2(1.6, 2.9) + 3.0) * 0.24 + n2(w * vec2(3.6, 7.4) + 8.0) * 0.17
+      + n2(w * vec2(8.0, 18.0)) * 0.11 + n2(w * vec2(19.0, 41.0)) * 0.08;
+    float c = smoothstep(0.44, 0.92, n) * (0.4 + 0.6 * n2(q * 0.9 + 4.0)) * uCirrus * smoothstep(0.02, 0.16, d.z) * 0.8;
+    vec3 glow = sunLight() * (0.20 + 0.10 * cs * cs + 0.55 * pow(max(cs, 0.0), 24.0)) + (uZen + uHor) * 0.42
+      + uFlashCol * (0.03 + 0.10 * pow(max(dot(d, uFlashDir), 0.0), 6.0));
+    sky = mix(sky, glow, c * (1.0 - uPall));
+    star *= 1.0 - c;
+  }
+  star *= 1.0 - uPall;
   // Soft horizon: haze thickens into the ground over a fraction of a degree instead of a hard edge.
   vec3 hazeEdge = mix(uGround, sky, 0.45);
   float edge = smoothstep(-0.6, 0.35, altd);
   vec3 col = altd < -0.6 ? uGround : mix(hazeEdge, sky + star, edge);
   col *= 1.0 - smoothstep(-1.0, 0.5, outside * uFocal);   // the rim of the full sphere
-  col = toSrgb(col);
-  col += (hash(gl_FragCoord.xy + fract(uTime * 0.37) * 311.0) - 0.5) / 255.0;   // dither away banding
   outColor = vec4(col, 1.0);
+}`;
+
+
+  // ---- the "film": what the bright picture becomes on screen
+  const COPY = `
+precision highp float;
+uniform sampler2D uFrom; uniform vec2 uStep; uniform float uFirst;
+out vec4 outColor;
+vec3 tap(vec2 o) { return min(texture(uFrom, gl_FragCoord.xy * 2.0 * uStep + o * uStep).rgb, vec3(400.0)); }
+void main() {   // half size, 13 taps in five overlapping boxes: no flicker from tiny bright points
+  vec3 a = tap(vec2(-2,-2)), b = tap(vec2(0,-2)), c = tap(vec2(2,-2)), d = tap(vec2(-2,0)), e = tap(vec2(0)), f = tap(vec2(2,0)),
+       g = tap(vec2(-2,2)), h = tap(vec2(0,2)), i = tap(vec2(2,2)), j = tap(vec2(-1,-1)), k = tap(vec2(1,-1)), l = tap(vec2(-1,1)), m = tap(vec2(1,1));
+  outColor = vec4((j + k + l + m) * 0.125 + (a + c + g + i) * 0.03125 + (b + d + f + h) * 0.0625 + e * 0.125, 1.0);
+}`;
+  const SPREAD = `
+precision highp float;
+uniform sampler2D uFrom; uniform vec2 uStep; uniform float uGain;
+uniform vec2 uInto;
+out vec4 outColor;
+void main() {
+  vec2 uv = gl_FragCoord.xy * uInto;
+  vec3 s = texture(uFrom, uv).rgb * 4.0;
+  for (int i = -1; i <= 1; i += 2) {
+    s += (texture(uFrom, uv + vec2(float(i), 0.0) * uStep).rgb + texture(uFrom, uv + vec2(0.0, float(i)) * uStep).rgb) * 2.0;
+    s += texture(uFrom, uv + vec2(float(i), 1.0) * uStep).rgb + texture(uFrom, uv + vec2(float(i), -1.0) * uStep).rgb;
+  }
+  outColor = vec4(s / 16.0 * uGain, 1.0);
+}`;
+  const FILM = `
+precision highp float;
+uniform sampler2D uFrom, uBloom;
+uniform vec2 uInto;
+uniform float uTime, uBloomGain, uFilm, uGrain;
+out vec4 outColor;
+float hash(vec2 p) { vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+void main() {
+  vec2 uv = gl_FragCoord.xy * uInto;
+  vec3 c = texture(uFrom, uv).rgb + texture(uBloom, uv).rgb * uBloomGain;
+  c *= uFilm;
+  // Below 0.6 the picture is left as it is; above, it rolls off softly, and light too bright for one
+  // colour spills into the others, so it burns out to white.
+  float top = max(c.r, max(c.g, c.b));
+  c = mix(c, vec3(dot(c, vec3(0.3, 0.55, 0.15))) + 0.25 * c, 0.75 * smoothstep(1.2, 9.0, top));
+  c = mix(c, 0.6 + 0.4 * (1.0 - exp(-(c - 0.6) / 0.4)), step(0.6, c));
+  c = clamp(c, 0.0, 1.0);
+  c = mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
+  vec2 g = gl_FragCoord.xy + fract(uTime * 0.37) * 311.0;
+  float n = hash(g) + hash(g + 71.7) - 1.0;
+  c += n / 255.0 + n * uGrain * (0.25 + sqrt(max(c, 0.0))) * (1.0 - c);   // dither away banding, plus sensor noise
+  outColor = vec4(c, 1.0);
 }`;
 
   async function fetchMap(url) {
@@ -338,6 +450,7 @@ void main() {
     const uniforms = { uSky: { value: null }, uRes: { value: new THREE.Vector2() }, uHasTex: { value: 0 } };
     const inputs = ['F', 'R', 'U', 'focal', 'curve', 'land', 'lat', 'lst', 'time', 'exposure', 'thresh', 'starBoost',
       'pollution', 'domeAz', 'zen', 'hor', 'dome', 'ground', 'sunDir', 'sunCol', 'moonDir', 'moonCol', 'eclPole', 'natural',
+      'flashDir', 'flashCol', 'pall', 'cirrus', 'scene',
       'activity', 'auroraTime', 'auroraVisibility', 'foldDepth', 'rayContrast', 'curtainHeight', 'upperRed', 'pinkFringe', 'pinkGlow', 'purpleGlow', 'tealTint', 'greenHeight', 'redHeight', 'pinkHeight', 'purpleHeight', 'fringeHeight'];
     const bindings = inputs.map(key => {
       const uniform = { value: null };
@@ -363,6 +476,53 @@ void main() {
       depthTest: false, depthWrite: false
     });
 
+    // The picture is built in light, not in screen colours: values far above 1 for the Sun or a
+    // fireball. Steps: sky -> impact clouds -> meteors -> (half-size copy for the lake) -> landscape
+    // -> bloom -> film (exposure, roll-off, grain).
+    const deep = renderer.extensions.has('EXT_color_buffer_float') || renderer.extensions.has('EXT_color_buffer_half_float');
+    const HALF_FLOAT = 1016, UBYTE = 1009, LINEAR = 1006;
+    const target = () => {
+      const t = new THREE.WebGLRenderTarget(1, 1, { depthBuffer: false, type: deep ? HALF_FLOAT : UBYTE, minFilter: LINEAR, magFilter: LINEAR });
+      if (!deep) t.texture.colorSpace = THREE.SRGBColorSpace;
+      return t;
+    };
+    const picture = target(), mirror = target(), blooms = Array.from({ length: 6 }, target);
+    const filter = (fragmentShader, uniforms, extra) => new THREE.RawShaderMaterial({ uniforms, vertexShader: VS, fragmentShader,
+      glslVersion: THREE.GLSL3, depthTest: false, depthWrite: false, ...extra });
+    const v2 = () => ({ value: new THREE.Vector2() });
+    const halve = filter(COPY, { uFrom: { value: null }, uStep: v2(), uFirst: { value: 0 } });
+    const spread = filter(SPREAD, { uFrom: { value: null }, uStep: v2(), uInto: v2(), uGain: { value: 1 } }, { transparent: true, blending: 2 });
+    const film = filter(FILM, { uFrom: { value: null }, uBloom: { value: null }, uInto: v2(), uTime: { value: 0 },
+      uBloomGain: { value: 1 }, uFilm: { value: 1 }, uGrain: { value: 0 } });
+    uniforms.uNoise = { value: new THREE.Texture() };
+    uniforms.uGroundTex = { value: new THREE.Texture() };
+    uniforms.uTreeTex = { value: new THREE.Texture() };
+    uniforms.uMirror = { value: mirror.texture };
+    const landMaterial = new THREE.RawShaderMaterial({ uniforms, vertexShader: VS, fragmentShader: SKY_LIB + Land.FRAGMENT,
+      glslVersion: THREE.GLSL3, depthTest: false, depthWrite: false, transparent: true, premultipliedAlpha: true });
+    let dataReady = false;
+    function makeData() {   // the noise and the shape of the land; made again when a lost context comes back
+      dataReady = true;
+      const N = 256, v = new Uint8Array(N * N), px = new Uint8Array(N * N * 4);
+      let h = 1234567;
+      for (let i = 0; i < v.length; i++) { h = Math.imul(h ^ (h >>> 15), 2246822507) + 0x9E3779B9 | 0; v[i] = (h ^ (h >>> 13)) >>> 24; }
+      for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+        px[(y * N + x) * 4] = v[((y + 239) & 255) * N + ((x + 37) & 255)];
+        px[(y * N + x) * 4 + 1] = v[y * N + x];
+      }
+      const put = (holder, w, hh, internal, type, data, f, wrap) => {
+        renderer.properties.remove(holder);
+        const tex = rawTexture(holder, w, hh, internal, f);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap);
+        unpackPlain();
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, hh, gl.RGBA, type, data);
+        return tex;
+      };
+      put(uniforms.uNoise.value, N, N, gl.RGBA8, gl.UNSIGNED_BYTE, px, gl.LINEAR, gl.REPEAT);
+      put(uniforms.uGroundTex.value, Land.GW, 2, gl.RGBA32F, gl.FLOAT, Land.ground, gl.NEAREST, gl.CLAMP_TO_EDGE);
+      put(uniforms.uTreeTex.value, Land.CELLS, Land.ROWS, gl.RGBA32F, gl.FLOAT, Land.trees, gl.NEAREST, gl.CLAMP_TO_EDGE);
+    }
+
     // Phones drop the WebGL context when memory runs short (or the tab sits in the background).
     // Ask for it back, keep the decoded map, and upload it again once the context returns.
     let lost = false;
@@ -377,6 +537,9 @@ void main() {
       const texture = uniforms.uSky.value;
       if (texture) texture.needsUpdate = true;
       auroraTarget.dispose();
+      for (const t of [picture, mirror, ...blooms]) t.dispose();
+      dataReady = false;
+      impact.reset();
       // the old GL objects are gone: start empty; tiles are fetched again (from the cache) as needed
       if (tiles?.gpu) { tiles.gpu = false; tiles.entries.clear(); tiles.uploads = []; for (let i = 0; i < MAX_LEVELS; i++) uniforms['uTileGrid' + i].value[3] = 0; }
       listeners.restored.forEach(fn => fn());
@@ -634,31 +797,87 @@ void main() {
       }
     }
 
+    // Draw one full-screen step into a target (null = the screen), over what is there or in its place.
+    function step(mat, into) {
+      renderer.setRenderTarget(into);
+      mesh.material = mat;
+      renderer.render(scene, camera);
+      mesh.material = material;
+    }
+    // Slow machines draw the picture a little smaller and let the film step stretch it back.
+    // Measured from the frame rate; `quality` is what the last seconds allowed.
+    let quality = 1, slow = 0, lastFrame = 0, autoQuality = true, before = 0;
+    function watchSpeed() {
+      const now = performance.now(), ms = now - lastFrame;
+      lastFrame = now;
+      if (!autoQuality || ms > 400 || document.hidden) return;
+      slow = Math.max(0, slow + (ms > 30 ? 1 : -1.5));
+      if (slow > 45 && quality > 0.5) { quality = Math.max(0.5, quality - 0.17); slow = 0; }
+    }
     function render(u) {
       if (lost) return;
+      watchSpeed();
+      if (u.impact && !before) before = quality;            // an impact is heavier than a plain sky:
+      else if (!u.impact && before) { if (autoQuality) quality = before; before = 0; slow = 0; }   // sharp again after it
+      if (!dataReady) makeData();
       updateTiles(u);
-      const size = uniforms.uRes.value;
-      if (size.x !== canvas.width || size.y !== canvas.height) {
-        size.set(canvas.width, canvas.height);
-        renderer.setSize(size.x, size.y, false);
+      if (screen.x !== canvas.width || screen.y !== canvas.height) {
+        screen.set(canvas.width, canvas.height);
+        renderer.setSize(screen.x, screen.y, false);
       }
+      const w = Math.max(2, Math.round(screen.x * quality)), h = Math.max(2, Math.round(screen.y * quality));
+      const size = uniforms.uRes.value.set(w, h), scale = h / screen.y;
+      picture.setSize(w, h);
       for (const { key, uniform } of bindings) uniform.value = u[key];
+      uniforms.uFocal.value = u.focal * scale;
+      renderer.autoClear = false;
       if (u.auroraVisibility > 0) {
         const passSize = uniforms.uPassSize.value;
         passSize.set(Math.ceil(size.x / 2), Math.ceil(size.y / 2));
         auroraTarget.setSize(passSize.x, passSize.y);
-        renderer.setRenderTarget(auroraTarget);
-        mesh.material = auroraMaterial;
-        renderer.render(scene, camera);
-        mesh.material = material;
-        renderer.setRenderTarget(null);
+        step(auroraMaterial, auroraTarget);
       }
-      renderer.render(scene, camera);
+      step(material, picture);
+      if (u.impact) impact.render(u.impact, picture, step);
+      renderer.setRenderTarget(picture);
+      meteors.render(u.width, u.height);
+
+      const shrink = (from, fw, fh, into) => {
+        into.setSize(Math.max(1, fw >> 1), Math.max(1, fh >> 1));
+        halve.uniforms.uFrom.value = from.texture;
+        halve.uniforms.uStep.value.set(1 / fw, 1 / fh);
+        step(halve, into);
+      };
+      if (u.land) {
+        shrink(picture, w, h, mirror);
+        step(landMaterial, picture);
+      }
+      let from = picture, fw = w, fh = h;
+      for (const b of blooms) { shrink(from, fw, fh, b); from = b; fw = Math.max(1, fw >> 1); fh = Math.max(1, fh >> 1); }
+      for (let i = blooms.length - 1; i > 0; i--) {
+        const a = blooms[i], b = blooms[i - 1];
+        spread.uniforms.uFrom.value = a.texture;
+        spread.uniforms.uStep.value.set(1 / a.width, 1 / a.height);
+        spread.uniforms.uInto.value.set(1 / b.width, 1 / b.height);
+        step(spread, b);
+      }
+      const f = film.uniforms;
+      f.uFrom.value = picture.texture; f.uBloom.value = blooms[0].texture;
+      f.uInto.value.set(1 / screen.x, 1 / screen.y);
+      f.uTime.value = performance.now() / 1000;
+      f.uBloomGain.value = 0.035; f.uFilm.value = u.film; f.uGrain.value = u.grain;
+      step(film, null);
     }
+    const screen = new THREE.Vector2();
+    const meteors = createMeteorPass(renderer, camera, uniforms);
+    const impact = createImpactPass(renderer, uniforms, SKY_LIB);
 
     return {
       maxTexture: renderer.capabilities.maxTextureSize,
-      load, render, setTiles,
+      load, render, setTiles, meteors,
+      // 1 = full size, down to 0.5 on slow machines; setting it stops the automatic choice
+      get quality() { return quality; },
+      set quality(q) { quality = q; autoQuality = false; },
       // high-resolution tiles: map width (0 = off), tiles in view and how many of them have loaded
       get tileInfo() {
         if (!tiles) return { width: 0, wanted: 0, ready: 0 };

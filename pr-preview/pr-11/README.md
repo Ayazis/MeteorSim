@@ -29,6 +29,8 @@ Then open <http://localhost:8765>. Opened from disk, it still works, but with a 
 - **Radiants:** each shower's radiant is at its real RA/Dec, so where it stands depends on place and time. The rate scales with the sine of its altitude, as the ZHR does. Scenarios jump to the shower's peak date at the best pre-dawn (or evening) hour for your site. Toward the horizon, stars dim, redden and twinkle more. Faint light loses its colour, as it does for night vision.
 - **Meteors:** each one burns up about 100 km high. Its speed and length on the sky come from the shower's speed, its distance from you and its angle from the radiant. Brightness follows the shower's population index, and fast, bright meteors leave drifting trains. Fireballs shed fragments and light up the landscape.
 - **Light pollution:** a Bortle-class slider (1–9, with an SQM readout) brightens the sky, adds a town's light dome and hides faint stars and meteors, which can bring a storm down to a trickle.
+- **The picture:** the sky, meteors, clouds and land are drawn in light (HDR) and then "developed": bright things bloom and burn out to white, and the exposure closes against a glare. A fireball lights the sky, the land and the lake, which mirrors whatever is above it. Slow devices draw it at a lower resolution.
+- **Famous impacts:** each replay moves you to the real place, date and light (for the prehistoric ones, a plausible one), with the path, height, distance and direction from the reports, as volumes of smoke and dust in 3D. You can look around while it plays; closing it brings back your own place, time and view. The growth of clouds and the wait for the shock wave are sped up. The land around you is the invented one below, with snow or desert where that fits.
 - **Invented:** the comet and the landscape.
 
 ## Add-on API
@@ -38,9 +40,12 @@ Then open <http://localhost:8765>. Opened from disk, it still works, but with a 
 ## Files
 
 - `index.html`, `style.css`: the page and the controls.
-- `sim.js`: the simulation (meteors, landscape, comet, controls) and a generated-sky fallback.
+- `sim.js`: the simulation (meteors, comet, controls) and a generated-sky fallback.
 - `planets.js`: where the planets are, how bright and how far (JPL approximate elements, 1800–2050).
-- `skygl.js`: the WebGL2 renderer for the real sky.
+- `skygl.js`: the WebGL2 renderer: the real sky, the HDR picture, bloom and film.
+- `land.js`: the landscape's shapes and its shader (lake, trees, mountains, snow, desert).
+- `meteor-pass.js`: meteors and their trains.
+- `impact-pass.js`, `impacts.js`: the volumes and the script of the famous impacts.
 - `assets/starmap_8k.jpg`, `assets/starmap_4k.jpg`: the star map. The 8K version loads on large screens.
 - `assets/sky32k/`, `assets/sky64k/`: the 32K and 64K star maps cut into 512 and 2048 tiles. Only the tiles in view load, once zoomed in past what the coarser map can show; 32K tiles fill in first, then 64K on top. Made with `tools/slice_starmap.py` from NASA's `starmap_2020_32k.exr` and `starmap_2020_64k.exr`.
 
