@@ -2338,6 +2338,17 @@
     el.pathNote.textContent = PATH_NOTES[mode];
     if (mode !== 'off') setPlanets(true);
   }
+  // Off -> tonight -> among the stars -> off, with a short message saying which one it is now.
+  const toast = $('toast');
+  let toastTimer = 0;
+  function nextPath() {
+    const modes = ['off', 'day', 'stars'], mode = modes[(modes.indexOf(S.planetPath) + 1) % 3];
+    setPath(mode);
+    toast.textContent = { off: 'Paths off', day: 'Paths: tonight', stars: 'Paths: among the stars' }[mode];
+    toast.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toast.classList.remove('show'), 1600);
+  }
   el.pathSeg.addEventListener('click', e => { const b = e.target.closest('button'); if (b) setPath(b.dataset.p); });
   $('playNight').addEventListener('click', () => { setPath('day'); setTime(3600); setPanel(false); });
   $('playYear').addEventListener('click', () => { setPath('stars'); setTime(NIGHTLY); setPanel(false); });
@@ -2491,6 +2502,7 @@
   // ---- looking around
   const pointers = new Map();
   let pinch = null;
+  let twoTap = null;   // two fingers down and still: a tap with both switches the paths
   // A double-click / double-tap toggles the sky guide. Turning it on opens the card of whatever is
   // under the finger; the guide's hit list is built while drawing, so if it was off, wait two frames
   // for it before picking the object.
@@ -2541,7 +2553,9 @@
       const [a, b] = [...pointers.values()];
       pinch = { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, fov: cam.fov };
       cancelLongPress();
-    }
+      pointers.forEach(p => { p.held = true; });   // lifting the last finger is not a tap of its own
+      twoTap = { t: e.timeStamp };   // when it happened, however late a busy page hears of it
+    } else twoTap = null;
   });
   canvas.addEventListener('pointermove', e => {
     const prev = pointers.get(e.pointerId);
@@ -2560,6 +2574,12 @@
       updateCam();
     }
     prev.x = e.clientX; prev.y = e.clientY;
+    if (twoTap) {   // a small wobble is still a tap; more starts a pinch from here
+      if (Math.hypot(e.clientX - prev.x0, e.clientY - prev.y0) < 12) return;
+      twoTap = null;
+      const [a, b] = [...pointers.values()];
+      if (pinch && b) pinch = { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, fov: cam.fov };
+    }
     if (pointers.size === 2 && pinch) {
       const [a, b] = [...pointers.values()];
       zoomTo(pinch.fov * pinch.d / (Math.hypot(a.x - b.x, a.y - b.y) || 1)); syncFov();
@@ -2582,6 +2602,8 @@
     }
     pointers.delete(e.pointerId);
     if (pointers.size < 2) pinch = null;
+    if (twoTap && (e.type !== 'pointerup' || e.timeStamp - twoTap.t > 450)) twoTap = null;
+    if (twoTap && !pointers.size) { twoTap = null; nextPath(); }
     if (!pointers.size) canvas.classList.remove('dragging');
   };
   canvas.addEventListener('pointerup', endPointer);
@@ -2606,6 +2628,7 @@
     else if (k === 'g') setLandscape(!S.landscape);
     else if (k === 'p') setPlanets(!S.planets);
     else if (k === 'a') allSky();
+    else if (k === 'o') nextPath();
     else if (k === 'f') $('fullscreen').click();
     else if (k === 'arrowleft') { cam.yaw -= 5 * DEG; updateCam(); }
     else if (k === 'arrowright') { cam.yaw += 5 * DEG; updateCam(); }

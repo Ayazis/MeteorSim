@@ -18,7 +18,7 @@ python -m http.server 8765
 
 Then open <http://localhost:8765>. Opened from disk, it still works, but with a generated sky in place of the real star map.
 
-**Controls:** pick a place on Earth (presets, latitude/longitude or your own location), a date and time of day, and a speed from pause to 3600×. Drag to look around, scroll or pinch to zoom (all the way out for the whole sky), shift-click the sky to move the radiant, Space to pause, H to hide the panel, C to toggle the comet, A for the all-sky view, G to turn the landscape off, P to mark the planets, F for fullscreen.
+**Controls:** pick a place on Earth (presets, latitude/longitude or your own location), a date and time of day, and a speed from pause to 3600×. Drag to look around, scroll or pinch to zoom (all the way out for the whole sky), shift-click the sky to move the radiant, Space to pause, H to hide the panel, C to toggle the comet, A for the all-sky view, G to turn the landscape off, P to mark the planets, O or a two-finger tap to switch their paths, F for fullscreen.
 
 ## What's modelled
 
