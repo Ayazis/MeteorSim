@@ -86,21 +86,22 @@
   // Just the direction, for drawing long tracks.
   const radecAt = (planet, ms) => radec(geo(planet.id, jdOf(ms)).G);
 
+  // `rgb` is the colour of the light itself, `mark` a stronger one to tell dots and paths apart.
   // `track`: how many days before and after now the path among the stars covers.
   const LIST = [
-    { id: 'mercury', n: 'Mercury', rgb: [214, 200, 184], km: 4879, track: 60,
+    { id: 'mercury', n: 'Mercury', rgb: [214, 200, 184], mark: [186, 168, 154], km: 4879, track: 60,
       i: 'The innermost planet. It never strays more than 28° from the Sun, so it only shows low in the dusk or dawn.' },
-    { id: 'venus', n: 'Venus', rgb: [255, 246, 214], km: 12104, track: 150,
+    { id: 'venus', n: 'Venus', rgb: [255, 246, 214], mark: [255, 238, 150], km: 12104, track: 150,
       i: 'The brightest planet, wrapped in cloud. As the evening or morning star it can cast shadows at a dark site.' },
-    { id: 'mars', n: 'Mars', rgb: [255, 150, 98], km: 6779, track: 210,
+    { id: 'mars', n: 'Mars', rgb: [255, 150, 98], mark: [255, 104, 66], km: 6779, track: 210,
       i: 'Rust-coloured by iron oxide. About every 26 months Earth overtakes it, and it loops backwards among the stars.' },
-    { id: 'jupiter', n: 'Jupiter', rgb: [255, 226, 186], km: 139822, track: 300,
+    { id: 'jupiter', n: 'Jupiter', rgb: [255, 226, 186], mark: [255, 178, 112], km: 139822, track: 300,
       i: 'The largest planet, brighter than any star. It spends about a year in each zodiac constellation.' },
-    { id: 'saturn', n: 'Saturn', rgb: [240, 214, 150], km: 116464, track: 365,
+    { id: 'saturn', n: 'Saturn', rgb: [240, 214, 150], mark: [226, 194, 84], km: 116464, track: 365,
       i: 'A steady, yellowish light. Its rings show in a small telescope and add to its brightness when they are tilted open.' },
-    { id: 'uranus', n: 'Uranus', rgb: [160, 226, 232], km: 50724, track: 365,
+    { id: 'uranus', n: 'Uranus', rgb: [160, 226, 232], mark: [104, 222, 222], km: 50724, track: 365,
       i: 'Just visible to the naked eye under a dark sky, if you know where to look. Found in 1781 by William Herschel.' },
-    { id: 'neptune', n: 'Neptune', rgb: [122, 160, 255], km: 49244, track: 365,
+    { id: 'neptune', n: 'Neptune', rgb: [122, 160, 255], mark: [96, 134, 255], km: 49244, track: 365,
       i: 'Too faint for the naked eye. Its position was calculated from Uranus\'s motion before anyone saw it, in 1846.' },
   ];
   window.Planets = { list: LIST, at, radecAt };

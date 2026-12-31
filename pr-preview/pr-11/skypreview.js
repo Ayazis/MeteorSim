@@ -10,7 +10,7 @@
     planet:  { label: 'Planet',      color: [255, 226, 186] },
   };
   function category(o) {
-    if (o.kind === 'star') return 'star';
+    if (o.kind === 'star' || o.id === 'sun') return 'star';
     if (o.kind === 'planet') return 'planet';
     const t = (o.t || '').toLowerCase();
     if (t.includes('black hole')) return 'hole';
@@ -21,6 +21,7 @@
   // Each named star: [colour of the main star, size, companion colours]. Sizes: d dwarf / main
   // sequence, g giant, b bright giant, s supergiant. 'wd' is a white dwarf. Checked against spectral types.
   const STARS = {
+    Sun: ['G', 'd', []],
     Sirius: ['A', 'd', ['wd']], Canopus: ['F', 'b', []], Arcturus: ['K2', 'g', []], 'Rigil Kentaurus': ['G', 'd', ['K', 'M']],
     Vega: ['A', 'd', []], Capella: ['G', 'g', ['G', 'M', 'M']], Rigel: ['B', 's', ['B']], Procyon: ['F', 'd', ['wd']],
     Betelgeuse: ['M', 's', []], Achernar: ['B', 'd', ['A']], Altair: ['A', 'd', []], Aldebaran: ['K5', 'g', []],
