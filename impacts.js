@@ -1,6 +1,9 @@
-// Famous impacts: cinematic replays of notable bolides and crater-forming impacts,
-// drawn on their own overlay canvas (#impacts) above the sky view, with their own render loop.
-// Reads window.meteorSim.cam (if present) only to find the horizon line.
+// Famous impacts: replays of notable bolides and crater-forming impacts, from the ground.
+//
+// With WebGL each one plays in 3D at its own place, date and time of day: SCENES says where you stand,
+// which way you look and how the body came in, and direct() turns the clock into what impact-pass.js
+// draws (smoke trail, fireball, clouds, falling ejecta) and into the light on sky and land.
+// Without WebGL a simpler 2D version plays on an overlay canvas (#impacts) over your own view.
 (() => {
   'use strict';
   const DEG = Math.PI / 180;
@@ -84,6 +87,149 @@
     },
   ];
 
+  // ---------------------------------------------------------------- the 3D scenes
+  // Distances in km from where you stand: at(azimuth, distance, height).
+  const at = (az, km, h) => [Math.sin(az * DEG) * km, Math.cos(az * DEG) * km, h];
+  // Work back from the point of peak brightness P: the body flies toward `heading`, coming down at
+  // `angle`. from/to: the heights where the drawn path begins and ends.
+  function path(P, heading, angle, from, to) {
+    const run = h => (h - P[2]) / Math.tan(angle * DEG), hx = Math.sin(heading * DEG), hy = Math.cos(heading * DEG);
+    const p = h => [P[0] - hx * run(h), P[1] - hy * run(h), h];
+    return { A: p(from), B: p(to), peak: (from - P[2]) / (from - to) };
+  }
+  // The ground (or a point `h` above it) at a distance: the Earth curves away below your horizon.
+  function overHorizon(az, km, h = 0) {
+    const R = 6371, a = km / R, p = at(az, (R + h) * Math.sin(a), (R + h) * Math.cos(a) - R);
+    return { P: p, up: at(az, Math.sin(a), Math.cos(a)) };
+  }
+  // site; utc [y, m, d, h, min] or { day, sun: altitude, falling }; look: [azimuth, altitude, field of view];
+  // light: how hard it lights the scene at its peak (1 = like full daylight on the screen).
+  const SCENES = {
+    chelyabinsk: { site: { name: 'Chelyabinsk', lat: 55.16, lon: 61.40, tz: 6 }, utc: [2013, 2, 15, 3, 21], look: [172, 24, 96],
+      ...path(at(181, 38, 30), 283, 18, 90, 15), light: 9, dur: 9, span: 0.05,
+      trail: { w: 0.85, twin: 1, thick: 1.25, hot: 0.55, start: 0.18, spread: 0.13 }, land: { snow: 1, turn: 40 }, cirrus: 0.25,
+      bits: { n: 9, from: 0.74, to: 0.86, lag: 0.55, drop: 5 } },
+    tunguska: { site: { name: 'Vanavara, Siberia', lat: 60.34, lon: 102.28, tz: 7 }, utc: [1908, 6, 30, 0, 14], look: [350, 20, 100],
+      ...path(at(335, 65, 8.5), 300, 35, 88, 6), light: 24, dur: 6, span: 0.05,
+      trail: { w: 0.75, twin: 0, thick: 1.1, hot: 0.5, start: 0.25, spread: 0.12 }, land: { turn: 225, mist: 0.6 }, cirrus: 0.45,
+      bits: { n: 5, from: 0.86, to: 0.96, lag: 0.5, drop: 3 },
+      cloud: { az: 335, km: 65, h0: 8.5, H: 21, R: 8.5, flat: 0.62, stem: 2.2, surge: 9, rise: 5.5, grow: 3.4, heat: 1.7, cool: 1.7, thick: 1.1, dust: [0.62, 0.58, 0.54] } },
+    sikhote: { site: { name: 'Sikhote-Alin', lat: 46.16, lon: 134.30, tz: 10 }, utc: [1947, 2, 12, 0, 38], look: [62, 17, 96],
+      ...path(at(80, 27, 5.8), 195, 41, 66, 0.5), light: 5, dur: 7, span: 0.05,
+      trail: { w: 0.60, twin: 0, thick: 1.7, hot: 0.8, start: 0.10, spread: 0.22 }, smoke: [0.60, 0.53, 0.50], land: { snow: 1, turn: -55 }, cirrus: 0.15,
+      bits: { n: 16, from: 0.72, to: 0.93, lag: 0.45, drop: 3.5 } },
+    peekskill: { site: { name: 'Pennsylvania', lat: 41.6, lon: -76.5, tz: -4 }, utc: [1992, 10, 9, 23, 48], look: [178, 15, 104],
+      A: [-250, -150, 52], B: [190, -70, 33], peak: 0.62, light: 0.75, dur: 15, tint: [0.75, 1.0, 0.80],
+      trail: { w: 0.10, twin: 0, thick: 0.05, hot: 0.9, start: 0.1, spread: 0.5 }, land: { turn: 55, mist: 0.5 },
+      bits: { n: 16, from: 0.30, to: 0.66, lag: 0.34, drop: 1.0, long: true } },
+    carancas: { site: { name: 'Carancas, Altiplano', lat: -16.66, lon: -69.04, tz: -5 }, utc: [2007, 9, 15, 16, 40], look: [48, 23, 96],
+      ...path(at(32, 1.5, 0), 262, 55, 55, 0), light: 3.5, dur: 5.5,
+      trail: { w: 0.16, twin: 0, thick: 0.9, hot: 0.35, start: 0.2, spread: 0.3 }, land: { dry: 1, turn: 0 }, cirrus: 0.3,
+      bits: { n: 2, from: 0.8, to: 0.9, lag: 0.4, drop: 1 },
+      cloud: { az: 32, km: 1.5, H: 0.62, R: 0.21, flat: 0.95, stem: 0.10, surge: 0.42, rise: 4.0, grow: 5.0, heat: 0.75, cool: 0.35, thick: 0.95, curtain: [0.22, 0.17, 1.2], dust: [0.66, 0.53, 0.42] } },
+    graze: { site: { name: 'Jackson Lake, Wyoming', lat: 43.86, lon: -110.68, tz: -6 }, utc: [1972, 8, 10, 20, 29], look: [272, 21, 104],
+      A: [-70, -330, 70], B: [-95, 340, 66], sag: 11, peak: 0.52, light: 0.35, dur: 15, tint: [1.0, 0.97, 0.90],
+      trail: { w: 0.34, twin: 0, thick: 0.42, hot: 0.5, start: 0.0, spread: 0.33 }, land: { turn: 135 }, cirrus: 0.2 },
+    barringer: { site: { name: 'Arizona, 50,000 years ago', lat: 35.03, lon: -111.02, tz: -7 }, utc: { day: [2023, 10, 20], sun: 5, falling: true }, look: [316, 24, 100],
+      ...path(at(300, 25, 0), 215, 45, 80, 0), light: 32, dur: 4.5, span: 0.04,
+      trail: { w: 0.9, twin: 0, thick: 1.2, hot: 0.5, start: 0.3, spread: 0.3 }, land: { dry: 1, turn: 0 }, cirrus: 0.4,
+      cloud: { az: 300, km: 25, H: 13.5, R: 7.6, flat: 0.62, stem: 2.0, surge: 9.5, rise: 6.5, grow: 5, heat: 2.1, cool: 2.8, thick: 1.15, curtain: [6.5, 5.5, 2.6], dust: [0.70, 0.53, 0.40] } },
+    popigai: { site: { name: 'Siberia, 35.7 million years ago', lat: 68.2, lon: 108.5, tz: 7 }, utc: { day: [2023, 4, 20], sun: -5.5, falling: true }, look: [28, 17, 98],
+      ...path(overHorizon(20, 400).P, 110, 45, 170, 0), light: 42, dur: 4, span: 0.05,
+      trail: { w: 9, twin: 0, thick: 1.0, hot: 0.7, start: 0.35, spread: 0.3 }, land: { turn: -95, mist: 0.4 }, cirrus: 0.3,
+      cloud: { az: 20, km: 400, H: 118, R: 92, flat: 0.60, stem: 30, surge: 120, rise: 7, grow: 6, heat: 2.4, cool: 6, thick: 1.1, curtain: [90, 85, 4.5], dust: [0.58, 0.47, 0.40] } },
+    chicxulub: { site: { name: 'North America, 66 million years ago', lat: 29.5, lon: -95.5, tz: -6 }, utc: { day: [2023, 4, 20], sun: -3, falling: false }, look: [137, 18, 102],
+      ...path(overHorizon(134, 1000).P, 225, 60, 420, -60), light: 60, dur: 3.2, span: 0.05,
+      trail: { w: 22, twin: 0, thick: 0.9, hot: 0.9, start: 0.35, spread: 0.3 }, land: { turn: 8, mist: 0.4 }, cirrus: 0.35,
+      cloud: { az: 134, km: 1000, H: 330, R: 270, flat: 0.62, stem: 100, surge: 330, rise: 8, grow: 7, heat: 2.7, cool: 9, thick: 1.0, curtain: [300, 260, 6], dust: [0.52, 0.42, 0.36] } },
+  };
+
+  const k3 = v => Math.hypot(v[0], v[1]) || 1;
+  const mix = (a, b, t) => a.map((x, i) => x + (b[i] - x) * t);
+  const unit = v => { const l = Math.hypot(...v) || 1; return v.map(x => x / l); };
+  const clamp01 = x => Math.min(1, Math.max(0, x));
+  const ramp = (a, b, x) => { const t = clamp01((x - a) / (b - a)); return t * t * (3 - 2 * t); };
+
+  function sceneTime(sc) {
+    if (Array.isArray(sc.utc)) { const [y, m, d, h, mi] = sc.utc; return Date.UTC(y, m - 1, d, h, mi); }
+    const { day: [y, m, d], sun, falling } = sc.utc, start = Date.UTC(y, m - 1, d) - sc.site.tz * 3600e3 + (falling ? 12 : 0) * 3600e3;
+    let best = start, err = 1e9;   // the moment that half of the day when the Sun stands at that height
+    for (let i = 0; i <= 240; i++) {
+      const ms = start + i * 180e3, e = Math.abs(MS().sunAltAt(ms, sc.site.lat, sc.site.lon) - sun);
+      if (e < err) { err = e; best = ms; }
+    }
+    return best;
+  }
+  const MS = () => window.MeteorSim;
+
+  // Everything impact-pass.js needs at time t, plus the light it throws.
+  function direct(c) {
+    const { e, sc, t } = c, D = sc.dur, crash = !e.altKm, go = clamp01(t / D), after = t - D * (crash ? 1 : sc.peak);
+    const where = s => { const p = mix(sc.A, sc.B, s); p[2] -= (sc.sag || 0) * 4 * s * (1 - s); return p; };
+    // How bright the body burns along its path: slowly at first, then a steep rise to the peak.
+    const x = go - sc.peak, w = sc.trail.spread;
+    let burn = e.kind === 'graze' || sc.bits?.long
+      ? Math.exp(-((x / (w * 1.1)) ** 2)) * (0.8 + 0.2 * Math.sin(t * 9) * Math.sin(t * 5.3))
+      : x < 0 ? 0.02 + 0.98 * Math.pow(go / sc.peak, 7) + 0.25 * Math.exp(-(((x + w * 1.5) / (w * 0.3)) ** 2)) : Math.exp(-x / 0.028) + 0.10 * Math.exp(-x / 0.12);
+    burn *= t < D ? ramp(0, 0.06, go) * (1 - ramp(0.94, 1, go) * (crash ? 0 : 1)) : 0;
+    let flash = 0;
+    if (sc.cloud && after > 0) flash = 1.15 * Math.exp(-after / (0.35 + 0.30 * sc.cloud.cool));
+    const calm = reduced.matches ? 0.12 : 1;   // no bright flashes for those who asked for less motion
+    const level = sc.light * (burn + flash) * calm;
+    const head = where(go), tint = sc.tint || [1, 0.93, 0.80], warm = [1, 0.72, 0.42];
+    const g = sc.cloud && overHorizon(sc.cloud.az, sc.cloud.km, sc.cloud.h0 || 0);
+    const src = unit(flash > burn ? [g.P[0], g.P[1], Math.max(g.P[2], 0) + (sc.cloud.H || 0) * 0.15] : head);
+    src[2] = Math.max(src[2], 0.02);
+    const col = (flash > burn ? mix(warm, tint, clamp01(flash)) : tint).map(v => v * level);
+    // Film exposure: the lens closes against the glare and opens again when it has gone.
+    const want = 1 / (1 + 0.30 * level);
+    c.film += (want - c.film) * (want < c.film ? 0.35 : 0.035);
+
+    const st = { trail: go > 0, cloud: false };
+    Object.assign(st, { A: sc.A, B: sc.B, go, age: t, span: D, sag: sc.sag || 0, start: sc.trail.start,
+      peak: [sc.peak, w], trail: [sc.trail.w, sc.trail.twin, sc.trail.thick, sc.trail.hot], smoke: sc.smoke || [0.86, 0.85, 0.84],
+      headPos: head, headLight: col.map(v => v * 2.2) });
+    if (g && after > 0) {
+      const k = sc.cloud, u = after, up = 1 - Math.exp(-u / k.rise), wide = 1 - Math.exp(-u / k.grow), h0 = k.h0 || 0;
+      const ground = overHorizon(k.az, k.km), R = k.R * (0.16 + 0.84 * wide);
+      const cur = k.curtain && Math.max(0, 1 - Math.exp(-u / k.curtain[2]));
+      Object.assign(st, { cloud: true, G: ground.P, up: ground.up,
+        cap: [h0 + (k.H - h0) * up + (h0 ? 0 : R * 0.25), R, k.stem * (h0 ? 0.25 + 0.75 * ramp(2, 9, u) : 0.35 + 0.65 * wide), k.surge * (0.12 + 0.88 * (1 - Math.exp(-u / (k.grow * 0.8))))],
+        blast: [k.heat * Math.exp(-u / k.cool) * calm ** 0.5, k.thick, k.curtain ? k.curtain[0] * cur * (1 - ramp(6, 16, u)) : 0, k.curtain ? k.curtain[1] * (0.3 + 0.7 * cur) : 1],
+        form: [k.flat, u, k.R * 0.36, ramp(0, 0.12, u)], dust: k.dust });
+    }
+    // the burning head, at full sharpness
+    const back = where(Math.max(0, go - (sc.bits?.long || e.kind === 'graze' ? 0.05 : 0.06)));
+    const km = Math.hypot(...head), big = 0.0011 + 0.0042 * Math.sqrt(clamp01(burn)) * Math.min(1.6, Math.log10(2 + sc.light));
+    const lum = burn > 0 && head[2] > -2 ? 5 + 26 * burn * Math.min(4, sc.light) * calm : 0;
+    Object.assign(st, { head: [lum * ramp(0, 0.05, go), big, 3.2 * ramp(0, 0.1, go) * (0.25 + burn) * (sc.bits?.long ? 1.4 : 1), t],
+      headDir: unit(head), tailDir: unit(back), headCol: tint, tailCol: sc.tint ? mix(sc.tint, warm, 0.55) : [1, 0.60, 0.26] });
+    // Fragments leave the body along the way, fall behind and below it, and burn out one by one.
+    const bits = c.bits.fill(0), tails = c.bitTails.fill(0);
+    if (sc.bits) for (let i = 0; i < Math.min(16, sc.bits.n); i++) {
+      const [h1, h2, h3, h4, h5] = c.dice[i], b = sc.bits, born = b.from + (b.to - b.from) * h1, raw = t / D - born;
+      if (raw <= 0) continue;
+      const slow = b.lag * (0.25 + h2), s = born + raw * (1 - slow * Math.min(1, raw * 5)), life = b.long ? 0.55 + 0.3 * h5 : 0.10 + 0.22 * h5;
+      const glow = (1 - raw / life) * ramp(0, 0.02, raw);
+      if (glow <= 0) continue;
+      const p = where(s), q = where(Math.max(born, s - (b.long ? 0.022 + 0.02 * h4 : 0.022) * (0.4 + h4)));
+      const fall = b.drop * raw * raw * (b.long ? 6 : 30) * (0.4 + h3), side = (h4 - 0.5) * raw * km * (b.long ? 0.02 : 0.16);
+      const across = unit([sc.B[1] - sc.A[1], sc.A[0] - sc.B[0], 0]);
+      for (const [v, f] of [[p, 1], [q, 0.8]]) { v[0] += across[0] * side * f; v[1] += across[1] * side * f; v[2] -= fall * f - (h3 - 0.5) * raw * km * 0.05 * f; }
+      if (p[2] < 0) continue;
+      bits.set([...unit(p), (b.long ? 5 : 9) * glow * (0.3 + h3) * calm ** 0.5], i * 4);
+      tails.set([...unit(q), 0.0005 + 0.0011 * h2], i * 4);
+    }
+    const fallout = (e.ejecta || 0) * ramp(4, 11, after);
+    Object.assign(st, { bits, bitTails: tails, rain: [fallout, t, 0, 0],
+      rainDir: g ? unit([g.P[0] / k3(g.P) * 0.34, g.P[1] / k3(g.P) * 0.34, 1]) : [0, 0, 1], glow: [0.30, 0.055, 0.014].map(v => v * fallout * 0.6) });
+    c.rep.impact = st;
+    c.rep.light = { dir: src, col: col.map((v, i) => v + fallout * [0.9, 0.22, 0.06][i]) };
+    if (fallout > level) c.rep.light.dir = unit([src[0] * 0.3, src[1] * 0.3, 1]);
+    c.rep.film = c.film;
+    c.rep.pall = Math.min(0.82, (e.ejecta || 0) * ramp(5, 18, after) * 0.9);
+  }
+
   const reduced = matchMedia('(prefers-reduced-motion: reduce)');
   const $ = id => document.getElementById(id);
 
@@ -92,25 +238,19 @@
   cv.id = 'impacts'; cv.setAttribute('aria-hidden', 'true');
   const sky = $('sky');
   (sky && sky.parentNode ? sky.parentNode.insertBefore(cv, sky.nextSibling) : document.body.appendChild(cv));
-  let pass = null, ctx = null;
-  function initRenderer() {
-    if (pass || ctx) return;
-    if (window.THREE) {
-      try { pass = createImpactPass(cv); }
-      catch (error) { console.warn('Impact WebGL renderer unavailable.', error); }
-    }
-    if (!pass) ctx = cv.getContext('2d');
+  let ctx = null;
+  function initRenderer() {   // the 2D version, for when there is no WebGL
+    if (ctx) return;
+    ctx = cv.getContext('2d');
     resize();
   }
   function clear() {
-    if (pass) pass.clear();
-    else ctx?.clearRect(0, 0, cv.width, cv.height);
+    ctx?.clearRect(0, 0, cv.width, cv.height);
   }
   let W = 0, H = 0, DPR = 1;
   function resize() {
     DPR = Math.min(window.devicePixelRatio || 1, 2);
     W = window.innerWidth; H = window.innerHeight;
-    if (pass) { pass.resize(W,H,DPR); return; }
     cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR);
     ctx?.setTransform(DPR, 0, 0, DPR, 0, 0);
   }
@@ -202,8 +342,20 @@
   const rnd = (a, b) => a + Math.random() * (b - a);
 
   function play(e) {
-    initRenderer();
     stop(true);
+    const sc = SCENES[e.id];
+    if (sc && MS().realSky) {
+      const upright = window.innerHeight > window.innerWidth, [az, alt, fov] = sc.look;
+      const rep = MS().beginReplay({ site: sc.site, ms: sceneTime(sc), land: sc.land, cirrus: sc.cirrus || 0,
+        view: { yaw: az * DEG, pitch: (upright ? alt + 6 : alt) * DEG, fov: (upright ? Math.min(118, fov + 16) : fov) * DEG } });
+      const crash = !e.altKm, bang = crash ? sc.dur : sc.dur * sc.peak, shockAt = e.shockS ? bang + Math.min(e.shockS, 9) : 0;
+      const dice = Array.from({ length: 16 }, (_, i) => [1, 2, 3, 4, 5].map(k => { const v = Math.sin((i + 1) * 127.1 * k + k * 311.7) * 43758.5453; return v - Math.floor(v); }));
+      cur = { e, sc, rep, real: true, t: 0, last: performance.now(), film: 1, dice, bits: new Float32Array(64), bitTails: new Float32Array(64),
+        bang, shockAt, realShock: e.shockS, end: Math.max(sc.dur + 20, shockAt + 9) + (e.ejecta ? 14 : 0) };
+      show(e);
+      return;
+    }
+    initRenderer();
     window.MeteorSim.limitFov?.(100);   // the replay is drawn on a flat view, so leave the all-sky one
     const hy = horizonY(), f = focalPx();
     // where the burst / impact appears: elevation from altitude and distance
@@ -223,6 +375,9 @@
       anchor: window.MeteorSim.getView(), e, t: 0, last: performance.now(), sx, sy, bx, by, hy, shockAt, realShock, smoke: [], sparks: [], frags: [],
       end: Math.max(e.dur + 14, shockAt + 6) + (e.ejecta ? 10 : 0), shaken: false,
     };
+    show(e);
+  }
+  function show(e) {
     document.body.classList.add('impact-on');
     window.MeteorSim.setPanel?.(false);   // get the panel out of the way of the replay
     renderCard(e);
@@ -235,27 +390,31 @@
     cancelAnimationFrame(raf); raf = 0;
     clear();
     document.documentElement.style.removeProperty('--impact-shake');
-    cv.style.transform = ''; if (sky) sky.style.transform = '';
+    cv.style.transform = ''; shake('');
     caption.classList.remove('show');
     if (!keep) {
+      MS()?.endReplay?.();
       window.MeteorSim.limitFov?.(null);
       cur = null; card.hidden = true; document.body.classList.remove('impact-on');
       document.querySelectorAll('#impactList button').forEach(b => b.setAttribute('aria-pressed', 'false'));
     }
   }
 
-  function say(text) { caption.textContent = text; caption.classList.add('show'); }
+  // the picture and the canvas over it move together
+  function shake(tr) {
+    for (const el of [sky, document.getElementById('skygl')]) if (el) el.style.transform = tr;
+  }
+  function say(text) { caption.textContent = text; caption.classList.add('show'); clearTimeout(say.timer); say.timer = setTimeout(() => caption.classList.remove('show'), 7000); }
 
   function frame(now) {
     const c = cur; if (!c) return;
     const dt = Math.min(0.05, (now - c.last) / 1000); c.last = now; c.t += dt;
+    if (c.real) return frame3d(c);
     const e = c.e, t = c.t, D = e.dur;
     const flash = flashCurve(e,t);
     const view = window.MeteorSim.getView();
     let transform = '';
-    if (pass) {
-      pass.draw(c,W,H,reduced.matches ? Math.min(.14,flash) : flash, pixelProjection(view,c.anchor));
-    } else {
+    {
       const [a,b,g,d,f,h,x,y,z] = pixelProjection(c.anchor,view);
       cv.style.transformOrigin = '0 0';
       cv.style.width = c.anchor.width + 'px';
@@ -282,12 +441,36 @@
     if (!reduced.matches && sk > 0) {
       const a = 14 * sk;
       const tr = `translate(${rnd(-a, a).toFixed(1)}px, ${rnd(-a, a).toFixed(1)}px)`;
-      transform = tr + ' ' + transform; if (sky) sky.style.transform = tr;
-    } else if (sky) sky.style.transform = '';
+      transform = tr + ' ' + transform; shake(tr);
+    } else shake('');
     cv.style.transform = transform;
-    if (!pass && reduced.matches && sk > 0.3) { ctx.fillStyle = `rgba(255,255,255,${0.06 * sk})`; ctx.fillRect(0, 0, W, H); }
+    if (reduced.matches && sk > 0.3) { ctx.fillStyle = `rgba(255,255,255,${0.06 * sk})`; ctx.fillRect(0, 0, W, H); }
 
-    if (t > c.end) { window.MeteorSim.limitFov?.(null); caption.classList.remove('show'); clear(); cv.style.transform = ''; if (sky) sky.style.transform = ''; raf = 0; return; }
+    if (t > c.end) { window.MeteorSim.limitFov?.(null); caption.classList.remove('show'); clear(); cv.style.transform = ''; shake(''); raf = 0; return; }
+    raf = requestAnimationFrame(frame);
+  }
+
+  // One moment of a 3D replay. The sky renderer draws it; here only the script: light, captions, shock.
+  function frame3d(c) {
+    const { e, t } = c;
+    direct(c);
+    if (t >= c.bang + 1.2 && !c.said) {
+      c.said = true;
+      if (e.kind === 'graze') say('It climbs back out of the atmosphere and returns to space.');
+      else if (c.realShock) say(`Silence. The shock wave arrives after ${fmtDelay(c.realShock)}${c.realShock > 9 ? ' (shortened here)' : ''}.`);
+      else say('Too far and too high: no shock wave reaches you, only a distant rumble at most.');
+    }
+    if (c.shockAt && t >= c.shockAt && !c.shaken) {
+      c.shaken = true;
+      say(`Shock wave: ${fmtDelay(c.realShock)} after the flash.` + (e.kind === 'global' ? ' Ejecta is raining back across the whole sky.' : ''));
+    }
+    const k = c.shockAt && t >= c.shockAt ? Math.exp(-(t - c.shockAt) * 1.5) * e.shake : 0;
+    if (!reduced.matches && k > 0.01) {
+      const u = t * 38, a = 13 * k;
+      shake(`translate(${(a * Math.sin(u) * Math.cos(u * 0.37)).toFixed(1)}px, ${(a * Math.cos(u * 1.21)).toFixed(1)}px) rotate(${(0.5 * k * Math.sin(u * 0.83)).toFixed(2)}deg) scale(${(1 + 0.05 * k).toFixed(3)})`);
+    } else shake('');
+    // The clouds stand still at the end; the scene stays until it is closed.
+    if (t > c.end) { caption.classList.remove('show'); shake(''); raf = 0; return; }
     raf = requestAnimationFrame(frame);
   }
 
@@ -430,5 +613,8 @@
     ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
   }
 
-  window.famousImpacts = { EVENTS, play: id => { const e = EVENTS.find(x => x.id === id); if (e) play(e); }, stop: () => stop() };
+  window.famousImpacts = { EVENTS, SCENES,
+    // jump the running replay to a moment (seconds) and hold it there; for looking at single frames
+    hold(t) { if (!cur?.real) return; cancelAnimationFrame(raf); for (cur.t = Math.max(0, t - 2); cur.t < t; cur.t += 0.03) direct(cur); cur.t = t; direct(cur); },
+    play: id => { const e = EVENTS.find(x => x.id === id); if (e) play(e); }, stop: () => stop() };
 })();

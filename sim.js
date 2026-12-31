@@ -639,39 +639,12 @@
     (i % 10 === 0 ? mwGlow : mw).push(q);
   }
 
-  // Landscape: three layers in degrees of altitude, every 0.05° of azimuth — a distant mountain range,
-  // nearer hills and the treeline in front. Haze makes the far layers a touch lighter.
-  const TN = 7200;   // samples per full circle (every 0.05°)
-  const far = new Float32Array(TN), mid = new Float32Array(TN), near = new Float32Array(TN), terr = new Float32Array(TN);
-  const ridge = x => (1 - Math.abs(Math.sin(x))) ** 2;
-  for (let i = 0; i < TN; i++) {
-    const a = (i / TN) * TAU;
-    const r = (ridge(a * 3 + 0.4) + 0.5 * ridge(a * 7 + 1.9) + 0.25 * ridge(a * 17 + 0.7) + 0.12 * ridge(a * 41 + 2.2)) / 1.87;
-    const range = smooth(0.15, 0.85, 0.5 + 0.5 * Math.sin(a - 1.63));   // the mountains lie to the south
-    far[i] = 0.35 + (0.4 + 3.6 * r ** 1.6) * range;
-    mid[i] = Math.max(0.15, 0.75 + 0.45 * Math.sin(a * 2 + 0.7) + 0.3 * Math.sin(a * 5 + 2.1)
-      + 0.15 * Math.sin(a * 11 + 0.3) + 0.06 * Math.sin(a * 29 + 1.3));
-    near[i] = Math.max(0.05, mid[i] * 0.55 + 0.1 * Math.sin(a * 13 + 1.1));
-  }
-  const forest = a => Math.sin(a * 3 + 1.1) + 0.6 * Math.sin(a * 7 + 0.4) > -0.35;
-  for (let k = 0; k < 2200; k++) {
-    const c = Math.floor(srand() * TN), a = (c / TN) * TAU;
-    if (!forest(a)) continue;
-    const h = 0.6 + srand() * 1.9;
-    const round = srand() < 0.12;
-    const hw = Math.max(2, Math.round((round ? 0.4 : 0.2) * h * 20 * (0.85 + srand() * 0.3)));
-    const base = near[c];
-    for (let j = -hw; j <= hw; j++) {
-      const idx = (c + j + TN) % TN, f = 1 - Math.abs(j) / hw;
-      // conifers: a narrow spire with slightly concave sides; broadleaf trees: a dome
-      const y = round ? base + h * 0.75 * Math.sqrt(1 - (j / hw) ** 2)
-                      : base + h * f ** 1.25 * (0.96 + 0.04 * srand());
-      if (y > near[idx]) near[idx] = y;
-    }
-  }
-  for (let i = 0; i < TN; i++) terr[i] = Math.max(far[i], mid[i], near[i]);
-  const terrIdx = az => ((Math.round((az / DEG) * 20) % TN) + TN) % TN;
-  const terrainAt = az => S.landscape ? terr[terrIdx(az)] : -90;   // no landscape hides nothing
+  // The landscape's shapes come from land.js. `scenery` says which country it is and how it lies:
+  // the land can be turned under the sky, which impact replays use to put the lake in view.
+  const { TN, far, mid, near } = window.Land;
+  const scenery = { snow: 0, dry: 0, turn: 0, mist: 0.35 };
+  const terrIdx = az => ((Math.round((az / DEG - scenery.turn) * 20) % TN) + TN) % TN;
+  const terrainAt = az => S.landscape ? (scenery.dry ? Land.terrDry : Land.terr)[terrIdx(az)] : -90;   // no landscape hides nothing
   const behindLand = v => S.landscape && Math.asin(clamp(v[2], -1, 1)) <= terrainAt(azOf(v)) * DEG;
 
   // Comet: a bright one low in the east before dawn. It sits still among the stars over a night's
@@ -756,7 +729,7 @@
       c.clearRect(0, 0, bg.width, bg.height);
       c.setTransform(DPR, 0, 0, DPR, 0, 0);
       c.globalCompositeOperation = 'lighter';
-      if (S.comet) drawComet(c, quick);
+      if (S.comet && !replay) drawComet(c, quick);
       c.globalAlpha = 1;
       c.globalCompositeOperation = 'source-over';
       return;
@@ -896,9 +869,9 @@
     c.setTransform(DPR, 0, 0, DPR, 0, 0);
     const col = skyColors();
     const haze = mix(col.hor, col.dome, 0.4);
-    fillLayer(c, far, rgb(mix(haze, col.ground, 0.6)));
-    fillLayer(c, mid, rgb(mix(haze, col.ground, 0.83)));
-    fillLayer(c, near, rgb(col.ground));
+    fillLayer(c, scenery.dry ? Land.mesa : far, rgb(mix(haze, col.ground, 0.6)));
+    fillLayer(c, scenery.dry ? Land.flat : mid, rgb(mix(haze, col.ground, 0.83)));
+    fillLayer(c, scenery.dry ? Land.flat : near, rgb(col.ground));
   }
 
   // Faint compass points on the horizon, just above the landscape. Without the landscape a thin line
@@ -994,7 +967,9 @@
         const b = Math.max(lit * soft * 0.75, earthshine) * 1.5;
         for (let c = 0; c < 3; c++) o[idx + c] = Math.min(255, data[t + c] * b * tint[c]);
         // a slightly soft limb for antialiasing
-        o[idx + 3] = 255 * Math.min(1, (1 - Math.sqrt(rr)) * n * 0.5);
+        // The dark side is no darker than the sky in front of it, so there the disc thins out.
+        const shine = Math.min(1, Math.max(o[idx], o[idx + 1], o[idx + 2]) / 60);
+        o[idx + 3] = 255 * Math.min(1, (1 - Math.sqrt(rr)) * n * 0.5) * (0.15 + 0.85 * shine);
       }
     }
     moonDiscCtx.putImageData(out, 0, 0);
@@ -1050,7 +1025,7 @@
         ctx.restore();
       }
     }
-    if (sunVec[2] > -0.02 || !S.landscape) {
+    if (!skyLive() && (sunVec[2] > -0.02 || !S.landscape)) {   // the WebGL sky has its own Sun
       const p = project(sunVec);
       if (p && onScreen(p, 200)) {
         const x = p[0], y = p[1], r = Math.max(3, 0.267 * pxPerDeg);
@@ -1189,11 +1164,14 @@
   }
 
   let visibleNow = 0;
+  // The light of this frame's fireballs, taken together: where it comes from, its colour and strength.
+  const flare = { dir: [0, 0, 1], col: [0, 0, 0] };
 
   function drawMeteors(dt, pass) {
     const ctx = mx;   // meteors go on their own layer so they can bloom
     ctx.lineCap = 'round';
     let flash = 0;
+    const from = [0, 0, 0], tint = [0, 0, 0];
     visibleNow = 0;
     for (let i = meteors.length - 1; i >= 0; i--) {
       const M = meteors[i];
@@ -1246,7 +1224,11 @@
       if (onScreen([hx, hy])) visibleNow++;
 
       const w = Math.min(7, 1.3 + Math.max(0, 3.5 - mNow) * 0.42);
-      if (mNow < -2) flash += Math.pow(10, -0.4 * (mNow + 2)) * 0.01;
+      if (mNow < -2) {
+        const f = Math.pow(10, -0.4 * (mNow + 2)) * 0.01, v = arcPoint(M, sH);
+        flash += f;
+        for (let k = 0; k < 3; k++) { from[k] += v[k] * f; tint[k] += (M.head[k] / 255) ** 2 * f; }
+      }
       if (pass) {
         pass.add(hx, hy, tx, ty, w, a, mNow, M);
         continue;
@@ -1291,10 +1273,11 @@
       ctx.globalAlpha = 1;
 
     }
+    flare.dir = norm(from); flare.col = tint.map(x => Math.min(1.8, x * 0.6));
     return flash;
   }
 
-  function drawTrains(dt) {
+  function drawTrains(dt, pass) {
     const ctx = mx;
     const sc = focal / 900;
     const dark = clamp((lmNow - 3) / 3.5, 0.15, 1);
@@ -1305,6 +1288,18 @@
       const k = T.age / T.life;
       if (k >= 1) { trains[i] = trains[trains.length - 1]; trains.pop(); continue; }
       const a = T.a0 * (1 - k) * (1 - k) * dark;
+      if (pass) {
+        let run = [];
+        const flush = () => { if (run.length > 1) pass.addTrain(run, (1.6 + T.age * 2.4) * Math.max(0.6, sc), mix(toLinear(T.col), [0.45, 0.10, 0.09], k), a * 1.5, T.age, T.seed); run = []; };
+        T.pts.forEach((v, j) => {
+          const p = project(v);
+          if (!p || (run.length && acrossRim(run[run.length - 1], p))) { flush(); if (!p) return; }
+          run.push([p[0] + (Math.sin(j * 0.8 + T.seed + T.age * 0.6) * T.age * 3 + T.wx * T.age) * sc,
+            p[1] + (Math.cos(j * 0.55 + T.seed) * T.age * 2 + T.wy * T.age) * sc]);
+        });
+        flush();
+        continue;
+      }
       ctx.beginPath();
       let started = false, before = null;
       for (let j = 0; j < T.pts.length; j++) {
@@ -1819,8 +1814,12 @@
   }
 
   function renderSky() {
-    const col = skyColors();
+    const col = skyColors(), light = replay?.light || flare;
     sky.render({
+      width: W, height: H, impact: replay?.impact || null,
+      flashDir: light.dir, flashCol: light.col, pall: replay?.pall || 0, cirrus: replay?.cirrus || 0,
+      scene: [scenery.snow, scenery.dry, scenery.turn, scenery.mist],
+      film: replay?.film ?? 1, grain: 0.012 * (1 - 0.7 * dayF),
       F, R, U, focal: focal * DPR, curve, land: S.landscape ? 1 : 0,
       lat: LAT, lst: lstNow(), time: simT,
       activity: S.aurora, auroraTime, ...appearance,
@@ -1849,6 +1848,39 @@
   }
 
   // ------------------------------------------------------------------ loop
+  // While a famous impact replays: its place, time and landscape stand in for yours. impacts.js
+  // refreshes `impact` (the volumes to draw), `light`, `film` (exposure) and `pall` every frame.
+  let replay = null;
+  function beginReplay({ site, ms, view, land, cirrus = 0 }) {
+    const before = replay ? replay.before : { obs: { ...OBS }, siteValue: el.site.value, ms: clockMs, speed: S.timeScale,
+      landscape: S.landscape, cam: { ...cam }, land: { ...scenery } };
+    stopFlight();
+    meteors.length = trains.length = 0;
+    replay = { before, impact: null, light: { dir: [0, 0, 1], col: [0, 0, 0] }, film: 1, pall: 0, cirrus };
+    Object.assign(scenery, { snow: 0, dry: 0, mist: 0.2, turn: 0 }, land);
+    setLocation(site, false);
+    el.site.value = 'custom';
+    setClock(ms);
+    setTime(1);
+    S.landscape = true;
+    Object.assign(cam, view);
+    updateCam(); syncFov();
+    return replay;
+  }
+  function endReplay() {
+    if (!replay) return;
+    const b = replay.before;
+    replay = null;
+    Object.assign(scenery, b.land);
+    setLocation(b.obs, false);
+    el.site.value = b.siteValue;
+    setClock(b.ms);
+    setTime(b.speed);
+    S.landscape = b.landscape;
+    Object.assign(cam, b.cam);
+    updateCam(); syncFov(); resetSpawn();
+  }
+
   const NIGHTLY = 432000;   // the "5 nights / s" speed
   let last = performance.now(), realT = 0, lastHud = 0, nightDebt = 0;
 
@@ -1875,7 +1907,8 @@
     if (S.shower !== 'sporadic') radVec = eqToHor(radRa, radDec, lstNow());
     radFactor = S.shower === 'sporadic' || !S.landscape ? 1 : Math.max(0, radVec[2]);
 
-    if (dt > 0) {
+    if (dt > 0 && replay) { simT += dt; resetSpawn(); }   // a replay has the sky to itself
+    else if (dt > 0) {
       simT += dt;
       auroraTime += dt * S.auroraSpeed;
       let n = 0;
@@ -1897,7 +1930,11 @@
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalCompositeOperation = 'source-over';
     ctx.globalAlpha = 1;
-    if (real) {
+    const pass = real ? sky.meteors : null;
+    let flash = 0;
+    if (real) {   // WebGL draws the sky, the meteors and the land; the 2D canvas on top only adds to it
+      drawTrains(dt, pass);
+      flash = drawMeteors(dt, pass);
       renderSky();
       ctx.clearRect(0, 0, canvas.width, canvas.height);
     }
@@ -1908,39 +1945,45 @@
       drawBrightStars(realT);
     }
     ctx.globalCompositeOperation = 'source-over';
-    drawConstellationLines();
+    if (!replay) drawConstellationLines();
     if (!real) drawAurora();
-    drawPlanets();
+    if (!replay || lmNow > 3) drawPlanets();
     drawSunMoon();
     drawLayers(dt);
 
-    mx.setTransform(1, 0, 0, 1, 0, 0);
-    mx.clearRect(0, 0, ml.width, ml.height);
-    mx.setTransform(DPR, 0, 0, DPR, 0, 0);
-    mx.globalCompositeOperation = 'lighter';
-    drawTrains(dt);
-    const pass = real ? sky.meteors : null;
-    const flash = drawMeteors(dt, pass);
-    pass?.render(W, H);
-    compositeMeteors();
+    if (!real) {
+      mx.setTransform(1, 0, 0, 1, 0, 0);
+      mx.clearRect(0, 0, ml.width, ml.height);
+      mx.setTransform(DPR, 0, 0, DPR, 0, 0);
+      mx.globalCompositeOperation = 'lighter';
+      drawTrains(dt);
+      flash = drawMeteors(dt, null);
+      compositeMeteors();
+    }
 
-    ctx.globalCompositeOperation = 'source-over';
+    // The land hides what stands behind it. In WebGL it is already in the picture below this canvas,
+    // so here its outline is only cut away.
+    ctx.globalCompositeOperation = real ? 'destination-out' : 'source-over';
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.drawImage(fg, 0, 0);
     ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    ctx.globalCompositeOperation = 'source-over';
 
-    if (flash > 0.002 && S.landscape) {   // a fireball lights up the whole landscape
+    if (!real && flash > 0.002 && S.landscape) {   // a fireball lights up the whole landscape
       ctx.globalCompositeOperation = 'lighter';
       ctx.fillStyle = `rgba(110,130,160,${Math.min(0.32, flash).toFixed(3)})`;
       ctx.fillRect(0, 0, W, H);
       ctx.globalCompositeOperation = 'source-over';
     }
+    if (replay) { guideHits = []; updateCard(); }
+    else {
     drawCardinals();
     drawRadiant();
     guideHits = []; labelBoxes = [];
     drawPlanetMarks();
     drawPlanetPaths();
     drawGuide();
+    }
 
     if (now - lastHud > 250) { updateHud(); refreshClockUi(); lastHud = now; }
   }
@@ -2136,6 +2179,7 @@
     b.type = 'button'; b.className = 'preset'; b.dataset.i = i;
     b.innerHTML = `<b>${pr.label}</b><span>${pr.sub}</span>`;
     b.addEventListener('click', () => {
+      window.famousImpacts?.stop();
       if (pr.lm !== undefined) setLm(pr.lm);
       setShower(pr.shower, { date: HIST_DATES[pr.label] }); setRate(pr.rate);
       setPanel(false);   // starting a scenario hides the panel so the sky is in full view
@@ -2640,6 +2684,7 @@
   // handy for poking at the simulation from the browser console
   window.meteorSim = { S, cam, meteors, trains, comet, render, setRate: r => setRate(r), setLm: l => setLm(l),
     project: v => { const p = project(v); return p && [p[0], p[1]]; }, arcPoint,
+    get sky() { return sky; }, scenery,
     get realSky() { return !!(sky && skyReady); }, get skyTexture() { return sky ? sky.textureSize : 0; } };
 
   /* ------------------------------------------------------------------ window.MeteorSim
@@ -2686,6 +2731,7 @@
     },
     getView: () => ({ yaw: cam.yaw, pitch: cam.pitch, fov: cam.fov, width: W, height: H, focal, curve }),
     get planets() { return planets; },
+    beginReplay, endReplay, sunAltAt: (ms, lat, lon) => { const l = [LAT, OBS.lon]; LAT = lat * DEG; OBS.lon = lon; const a = sunAltAt(ms); [LAT, OBS.lon] = l; return a; },
     limitFov(deg) {
       fovLimit = deg ? deg * DEG : 0;
       if (cam.fov > maxFov()) { stopFlight(); cam.pitch = Math.min(cam.pitch, homePitch, 40 * DEG); }
