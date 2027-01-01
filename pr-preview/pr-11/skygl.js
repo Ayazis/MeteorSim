@@ -451,6 +451,7 @@ void main() {
     const inputs = ['F', 'R', 'U', 'focal', 'curve', 'land', 'lat', 'lst', 'time', 'exposure', 'thresh', 'starBoost',
       'pollution', 'domeAz', 'zen', 'hor', 'dome', 'ground', 'sunDir', 'sunCol', 'moonDir', 'moonCol', 'eclPole', 'natural',
       'flashDir', 'flashCol', 'pall', 'cirrus', 'scene',
+      'near', 'nearB', 'paint', 'wood', 'wave', 'waveB',
       'activity', 'auroraTime', 'auroraVisibility', 'foldDepth', 'rayContrast', 'curtainHeight', 'upperRed', 'pinkFringe', 'pinkGlow', 'purpleGlow', 'tealTint', 'greenHeight', 'redHeight', 'pinkHeight', 'purpleHeight', 'fringeHeight'];
     const bindings = inputs.map(key => {
       const uniform = { value: null };

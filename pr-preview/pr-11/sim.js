@@ -1813,11 +1813,14 @@
     ctx.restore();
   }
 
+  // What land.js draws close by and the blast crossing the land; only impact replays have any.
+  const NOTHING_CLOSE = { near: [0, 0, 0, 0], nearB: [0, 1, 0, 0], paint: [0, 0, 0], wood: new Float32Array(24), wave: [0, 1, 1e4, 0], waveB: [0, 0] };
   function renderSky() {
     const col = skyColors(), light = replay?.light || flare;
     sky.render({
       width: W, height: H, impact: replay?.impact || null,
       flashDir: light.dir, flashCol: light.col, pall: replay?.pall || 0, cirrus: replay?.cirrus || 0,
+      ...(replay?.close || NOTHING_CLOSE),
       scene: [scenery.snow, scenery.dry, scenery.turn, scenery.mist],
       film: replay?.film ?? 1, grain: 0.012 * (1 - 0.7 * dayF),
       F, R, U, focal: focal * DPR, curve, land: S.landscape ? 1 : 0,

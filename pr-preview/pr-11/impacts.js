@@ -103,42 +103,53 @@
     return { P: p, up: at(az, Math.sin(a), Math.cos(a)) };
   }
   // site; utc [y, m, d, h, min] or { day, sun: altitude, falling }; look: [azimuth, altitude, field of view];
+  // near: what stands close by (kinds in land.js: 1 car, 2 cabin, 3 mud house, 4 mammoths, 5 sauropod), its direction,
+  // distance in metres and heading; wood: single trees [azimuth, metres, height]; fells: the blast flattens the forest;
   // light: how hard it lights the scene at its peak (1 = like full daylight on the screen).
   const SCENES = {
     chelyabinsk: { site: { name: 'Chelyabinsk', lat: 55.16, lon: 61.40, tz: 6 }, utc: [2013, 2, 15, 3, 21], look: [172, 24, 96],
+      near: { kind: 1, az: 188, m: 22, turn: 72, dry: 7, size: 10, paint: [0.20, 0.03, 0.025] }, wood: [[203, 38, 13], [150, 52, 16], [143, 60, 12], [222, 70, 17]], sound: { place: 'snow', effects: ['glass', 'alarm'], echoes: [[1.2, 0.5], [1.7, 0.35], [2.5, 0.3], [3.6, 0.2], [4.3, 0.22]] },
       ...path(at(181, 38, 30), 283, 18, 90, 15), light: 9, dur: 9, span: 0.05,
       trail: { w: 0.85, twin: 1, thick: 1.25, hot: 0.55, start: 0.18, spread: 0.13 }, land: { snow: 1, turn: 40 }, cirrus: 0.25,
       bits: { n: 9, from: 0.74, to: 0.86, lag: 0.55, drop: 5 } },
     tunguska: { site: { name: 'Vanavara, Siberia', lat: 60.34, lon: 102.28, tz: 7 }, utc: [1908, 6, 30, 0, 14], look: [350, 20, 100],
+      near: { kind: 2, az: 9, m: 30, turn: 20, dry: 11, size: 12, paint: [0.20, 0.15, 0.11], lit: 0 }, wood: [[24, 42, 17], [318, 46, 19], [309, 60, 15], [33, 60, 20]], fells: true, sound: { place: 'forest', effects: ['trees'], echoes: [[1.4, 0.5], [2.3, 0.4], [3.8, 0.3]] },
       ...path(at(335, 65, 8.5), 300, 35, 88, 6), light: 24, dur: 6, span: 0.05,
       trail: { w: 0.75, twin: 0, thick: 1.1, hot: 0.5, start: 0.25, spread: 0.12 }, land: { turn: 225, mist: 0.6 }, cirrus: 0.45,
       bits: { n: 5, from: 0.86, to: 0.96, lag: 0.5, drop: 3 },
       cloud: { az: 335, km: 65, h0: 8.5, H: 21, R: 8.5, flat: 0.62, stem: 2.2, surge: 9, rise: 5.5, grow: 3.4, heat: 1.7, cool: 1.7, thick: 1.1, dust: [0.62, 0.58, 0.54] } },
     sikhote: { site: { name: 'Sikhote-Alin', lat: 46.16, lon: 134.30, tz: 10 }, utc: [1947, 2, 12, 0, 38], look: [62, 17, 96],
+      near: { kind: 2, az: 83, m: 32, turn: 75, dry: 11, size: 12, paint: [0.19, 0.14, 0.10], lit: 0.15 }, wood: [[95, 44, 16], [36, 48, 18], [29, 62, 14], [101, 62, 19]], sound: { place: 'snow', effects: ['trees'], echoes: [[0.9, 0.5], [1.5, 0.45], [2.0, 0.4], [2.9, 0.35], [3.7, 0.3], [4.8, 0.25]] },
       ...path(at(80, 27, 5.8), 195, 41, 66, 0.5), light: 5, dur: 7, span: 0.05,
       trail: { w: 0.60, twin: 0, thick: 1.7, hot: 0.8, start: 0.10, spread: 0.22 }, smoke: [0.60, 0.53, 0.50], land: { snow: 1, turn: -55 }, cirrus: 0.15,
       bits: { n: 16, from: 0.72, to: 0.93, lag: 0.45, drop: 3.5 } },
     peekskill: { site: { name: 'Pennsylvania', lat: 41.6, lon: -76.5, tz: -4 }, utc: [1992, 10, 9, 23, 48], look: [178, 15, 104],
+      near: { kind: 1, az: 195, m: 20, turn: 115, dry: 7, size: 10, paint: [0.24, 0.02, 0.02], lit: 0 }, wood: [[211, 40, 14], [148, 48, 16]], sound: { place: 'night' },
       A: [-250, -150, 52], B: [190, -70, 33], peak: 0.62, light: 0.75, dur: 15, tint: [0.75, 1.0, 0.80],
       trail: { w: 0.10, twin: 0, thick: 0.05, hot: 0.9, start: 0.1, spread: 0.5 }, land: { turn: 55, mist: 0.5 },
       bits: { n: 16, from: 0.30, to: 0.66, lag: 0.34, drop: 1.0, long: true } },
     carancas: { site: { name: 'Carancas, Altiplano', lat: -16.66, lon: -69.04, tz: -5 }, utc: [2007, 9, 15, 16, 40], look: [48, 23, 96],
+      near: { kind: 3, az: 65, m: 27, turn: -30, dry: 9, size: 10, paint: [0.34, 0.22, 0.14], lit: 0 }, wood: [], sound: { place: 'desert', effects: ['sand'] },
       ...path(at(32, 1.5, 0), 262, 55, 55, 0), light: 3.5, dur: 5.5,
       trail: { w: 0.16, twin: 0, thick: 0.9, hot: 0.35, start: 0.2, spread: 0.3 }, land: { dry: 1, turn: 0 }, cirrus: 0.3,
       bits: { n: 2, from: 0.8, to: 0.9, lag: 0.4, drop: 1 },
       cloud: { az: 32, km: 1.5, H: 0.62, R: 0.21, flat: 0.95, stem: 0.10, surge: 0.42, rise: 4.0, grow: 5.0, heat: 0.75, cool: 0.35, thick: 0.95, curtain: [0.22, 0.17, 1.2], dust: [0.66, 0.53, 0.42] } },
     graze: { site: { name: 'Jackson Lake, Wyoming', lat: 43.86, lon: -110.68, tz: -6 }, utc: [1972, 8, 10, 20, 29], look: [272, 21, 104],
+      near: { kind: 1, az: 289, m: 21, turn: 200, dry: 7, size: 10, paint: [0.06, 0.12, 0.17] }, wood: [[303, 40, 18], [238, 46, 20], [231, 58, 16]], sound: { place: 'forest' },
       A: [-70, -330, 70], B: [-95, 340, 66], sag: 11, peak: 0.52, light: 0.35, dur: 15, tint: [1.0, 0.97, 0.90],
       trail: { w: 0.34, twin: 0, thick: 0.42, hot: 0.5, start: 0.0, spread: 0.33 }, land: { turn: 135 }, cirrus: 0.2 },
     barringer: { site: { name: 'Arizona, 50,000 years ago', lat: 35.03, lon: -111.02, tz: -7 }, utc: { day: [2023, 10, 20], sun: 5, falling: true }, look: [316, 24, 100],
+      near: { kind: 4, az: 336, m: 25, turn: 252, dry: 9, size: 12, paint: [0, 0, 0] }, wood: [], sound: { place: 'mammoths', effects: ['sand', 'beasts'], echoes: [[1.3, 0.6], [2.6, 0.5], [4.4, 0.35]], quake: 0.7 },
       ...path(at(300, 25, 0), 215, 45, 80, 0), light: 32, dur: 4.5, span: 0.04,
       trail: { w: 0.9, twin: 0, thick: 1.2, hot: 0.5, start: 0.3, spread: 0.3 }, land: { dry: 1, turn: 0 }, cirrus: 0.4,
       cloud: { az: 300, km: 25, H: 13.5, R: 7.6, flat: 0.62, stem: 2.0, surge: 9.5, rise: 6.5, grow: 5, heat: 2.1, cool: 2.8, thick: 1.15, curtain: [6.5, 5.5, 2.6], dust: [0.70, 0.53, 0.40] } },
     popigai: { site: { name: 'Siberia, 35.7 million years ago', lat: 68.2, lon: 108.5, tz: 7 }, utc: { day: [2023, 4, 20], sun: -5.5, falling: true }, look: [28, 17, 98],
+      near: null, wood: [[46, 34, 21], [52, 46, 24], [350, 44, 22], [342, 56, 18], [59, 62, 20]], fells: true, sound: { place: 'beasts', effects: ['trees'], echoes: [[1.6, 0.6], [3.1, 0.5], [5, 0.4]], quake: 1 },
       ...path(overHorizon(20, 400).P, 110, 45, 170, 0), light: 42, dur: 4, span: 0.05,
       trail: { w: 9, twin: 0, thick: 1.0, hot: 0.7, start: 0.35, spread: 0.3 }, land: { turn: -95, mist: 0.4 }, cirrus: 0.3,
       cloud: { az: 20, km: 400, H: 118, R: 92, flat: 0.60, stem: 30, surge: 120, rise: 7, grow: 6, heat: 2.4, cool: 6, thick: 1.1, curtain: [90, 85, 4.5], dust: [0.58, 0.47, 0.40] } },
     chicxulub: { site: { name: 'North America, 66 million years ago', lat: 29.5, lon: -95.5, tz: -6 }, utc: { day: [2023, 4, 20], sun: -3, falling: false }, look: [137, 18, 102],
+      near: { kind: 5, az: 155, m: 50, turn: 72, dry: 15, size: 19, paint: [0, 0, 0] }, wood: [[168, 50, 20], [103, 58, 22], [97, 70, 18]], fells: true, sound: { place: 'beasts', effects: ['trees', 'beasts'], echoes: [[1.8, 0.7], [3.4, 0.6], [5.5, 0.5]], quake: 1, fire: 1 },
       ...path(overHorizon(134, 1000).P, 225, 60, 420, -60), light: 60, dur: 3.2, span: 0.05,
       trail: { w: 22, twin: 0, thick: 0.9, hot: 0.9, start: 0.35, spread: 0.3 }, land: { turn: 8, mist: 0.4 }, cirrus: 0.35,
       cloud: { az: 134, km: 1000, H: 330, R: 270, flat: 0.62, stem: 100, surge: 330, rise: 8, grow: 7, heat: 2.7, cool: 9, thick: 1.0, curtain: [300, 260, 6], dust: [0.52, 0.42, 0.36] } },
@@ -147,6 +158,15 @@
   const k3 = v => Math.hypot(v[0], v[1]) || 1;
   const mix = (a, b, t) => a.map((x, i) => x + (b[i] - x) * t);
   const unit = v => { const l = Math.hypot(...v) || 1; return v.map(x => x / l); };
+  // The close-by set as land.js wants it. On a tall phone screen it moves toward the middle, into view.
+  function stage(sc, upright) {
+    const n = sc.near, toward = az => { const [look] = sc.look, off = ((az - look + 540) % 360) - 180; return upright ? look + off * 0.62 : az; };
+    const wood = new Float32Array(24);
+    (sc.wood || []).slice(0, 6).forEach(([az, m, h], i) => { const p = at(toward(az), m, 0); wood.set([p[0], p[1], h, i * 1.37 + 0.31], i * 4); });
+    const p = n ? at(toward(n.az), n.m, 0) : [0, 0];
+    return { near: [p[0], p[1], n ? (90 - n.turn) * DEG : 0, n ? n.kind : 0], nearB: [n?.dry || 0, n?.size || 1, 0, n?.lit || 0],
+      paint: n?.paint || [0, 0, 0], wood, wave: [0, 1, 1e4, 0], waveB: [0, 28], az: n ? toward(n.az) * DEG : 0 };
+  }
   const clamp01 = x => Math.min(1, Math.max(0, x));
   const ramp = (a, b, x) => { const t = clamp01((x - a) / (b - a)); return t * t * (3 - 2 * t); };
 
@@ -223,6 +243,13 @@
     const fallout = (e.ejecta || 0) * ramp(4, 11, after);
     Object.assign(st, { bits, bitTails: tails, rain: [fallout, t, 0, 0],
       rainDir: g ? unit([g.P[0] / k3(g.P) * 0.34, g.P[1] / k3(g.P) * 0.34, 1]) : [0, 0, 1], glow: [0.30, 0.055, 0.014].map(v => v * fallout * 0.6) });
+    // The blast on the ground: it crosses the last 600 m in four seconds and then blows on past.
+    const set = c.set, togo = c.shockAt ? (c.shockAt - t) * 150 : 1e4, src2 = unit([sc.cloud ? g.P[0] : where(sc.peak)[0], sc.cloud ? g.P[1] : where(sc.peak)[1], 0]);
+    const blows = c.shockAt && togo < 620 && togo > -1800;
+    set.wave = [src2[0], src2[1], togo, blows ? Math.max(0.25, e.shake) * (reduced.matches ? 0.35 : 1) : 0];
+    set.waveB = [sc.fells && c.shockAt ? ramp(2.7, 5.5, t - c.shockAt) : 0, blows ? 85 : 32];
+    set.nearB[2] = sc.sound.effects?.includes('alarm') && c.shockAt && t > c.shockAt + 0.7 && t < c.shockAt + 14 ? (Math.sin(t * 9) > 0 ? 1 : 0) : 0;
+    c.rep.close = set;
     c.rep.impact = st;
     c.rep.light = { dir: src, col: col.map((v, i) => v + fallout * [0.9, 0.22, 0.06][i]) };
     if (fallout > level) c.rep.light.dir = unit([src[0] * 0.3, src[1] * 0.3, 1]);
@@ -232,6 +259,8 @@
 
   const reduced = matchMedia('(prefers-reduced-motion: reduce)');
   const $ = id => document.getElementById(id);
+
+  const sound = createImpactSound();
 
   // ---------------------------------------------------------------- canvas
   const cv = document.createElement('canvas');
@@ -305,7 +334,8 @@
       [e.altKm > 0 && e.kind !== 'crater' ? 'Airburst' : 'Result', e.outcome], ['Effects', e.effects], ['Casualties', e.toll],
     ];
     card.innerHTML = `<div class="ic-head"><div><div class="ic-kicker">Famous impacts</div><h2>${e.name}</h2></div>
-      <button type="button" class="icon-btn" data-a="close" aria-label="Close">&times;</button></div>
+      <div class="ic-tools">${sound.available ? '<button type="button" class="icon-btn" data-a="sound"></button>' : ''}
+      <button type="button" class="icon-btn" data-a="close" aria-label="Close">&times;</button></div></div>
       <dl class="stats">${rows.map(r => `<dt>${r[0]}</dt><dd>${r[1]}</dd>`).join('')}</dl>
       <p class="note">${e.note}</p>
       <p class="ic-view">Seen from ${e.obsKm < 10 ? e.obsKm + ' km' : '~' + e.obsKm + ' km'} away${e.peakSun >= 1 ? `, peaking ~${fmtSun(e.peakSun)} brighter than the Sun` : ''}.</p>
@@ -313,15 +343,25 @@
       <button type="button" class="chip" data-a="close">Close</button></div>`;
     card.classList.remove('open');
     card.hidden = false;
+    soundButton();
   }
+  function soundButton() {
+    const b = card.querySelector('[data-a="sound"]');
+    if (!b) return;
+    b.title = sound.muted ? 'Turn the sound on (M)' : 'Turn the sound off (M)';
+    b.setAttribute('aria-label', b.title);
+    b.innerHTML = `<svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5z"/>${sound.muted ? '<path d="M16 9.5l5 5M21 9.5l-5 5"/>' : '<path d="M15.5 9a4.2 4.2 0 010 6M18.3 6.5a8 8 0 010 11"/>'}</svg>`;
+  }
+  function toggleSound() { sound.muted = !sound.muted; soundButton(); }
   function fmtSun(x) { return x >= 1000 ? `10${sup(Math.round(Math.log10(x)))}×` : `${Math.round(x)}×`; }
   function sup(n) { return String(n).split('').map(c => '⁰¹²³⁴⁵⁶⁷⁸⁹'[+c]).join(''); }
   card.addEventListener('click', ev => {
     const a = ev.target.closest('[data-a]'); if (!a) return;
-    if (a.dataset.a === 'details') { card.classList.toggle('open'); a.textContent = card.classList.contains('open') ? 'Less' : 'Details'; }
+    if (a.dataset.a === 'sound') toggleSound();
+    else if (a.dataset.a === 'details') { card.classList.toggle('open'); a.textContent = card.classList.contains('open') ? 'Less' : 'Details'; }
     else if (a.dataset.a === 'replay' && cur) play(cur.e); else stop();
   });
-  window.addEventListener('keydown', ev => { if (ev.key === 'Escape' && cur) stop(); });
+  window.addEventListener('keydown', ev => { if (ev.key === 'Escape' && cur) stop(); else if (ev.key.toLowerCase() === 'm' && cur && !ev.target.closest?.('input, select')) toggleSound(); });
 
   // ---------------------------------------------------------------- panel list
   function buildList() {
@@ -350,11 +390,13 @@
         view: { yaw: az * DEG, pitch: (upright ? alt + 6 : alt) * DEG, fov: (upright ? Math.min(118, fov + 16) : fov) * DEG } });
       const crash = !e.altKm, bang = crash ? sc.dur : sc.dur * sc.peak, shockAt = e.shockS ? bang + Math.min(e.shockS, 9) : 0;
       const dice = Array.from({ length: 16 }, (_, i) => [1, 2, 3, 4, 5].map(k => { const v = Math.sin((i + 1) * 127.1 * k + k * 311.7) * 43758.5453; return v - Math.floor(v); }));
-      cur = { e, sc, rep, real: true, t: 0, last: performance.now(), film: 1, dice, bits: new Float32Array(64), bitTails: new Float32Array(64),
+      cur = { e, sc, rep, real: true, t: 0, last: performance.now(), film: 1, dice, bits: new Float32Array(64), bitTails: new Float32Array(64), set: stage(sc, upright), from: Math.atan2(...(sc.cloud ? overHorizon(sc.cloud.az, sc.cloud.km).P : mix(sc.A, sc.B, sc.peak))),
         bang, shockAt, realShock: e.shockS, end: Math.max(sc.dur + 20, shockAt + 9) + (e.ejecta ? 14 : 0) };
+      sound.start(sc.sound.place);
       show(e);
       return;
     }
+    sound.start('forest');
     initRenderer();
     window.MeteorSim.limitFov?.(100);   // the replay is drawn on a flat view, so leave the all-sky one
     const hy = horizonY(), f = focalPx();
@@ -388,6 +430,7 @@
 
   function stop(keep) {
     cancelAnimationFrame(raf); raf = 0;
+    sound.stop();
     clear();
     document.documentElement.style.removeProperty('--impact-shake');
     cv.style.transform = ''; shake('');
@@ -427,6 +470,7 @@
     }
 
     // captions and the shock wave
+    if (t >= D - 0.3) sound.hush();
     if (t >= D && !c.said) {
       c.said = true;
       if (e.kind === 'graze') say('It climbs back out of the atmosphere and returns to space.');
@@ -435,6 +479,7 @@
     }
     if (c.shockAt && t >= c.shockAt && !c.shaken) {
       c.shaken = true;
+      sound.shock({ power: e.shake, az: window.MeteorSim.getView().yaw });
       say(`Shock wave: ${fmtDelay(c.realShock)} after the flash.` + (e.kind === 'global' ? ' Then ejecta begins raining back across the sky.' : ''));
     }
     const sk = c.shockAt && t >= c.shockAt ? Math.max(0, 1 - (t - c.shockAt) / 2.2) * e.shake : 0;
@@ -454,6 +499,12 @@
   function frame3d(c) {
     const { e, t } = c;
     direct(c);
+    const s = c.sc.sound;
+    sound.look(MS().getView().yaw);
+    if (t >= c.bang - 0.3) sound.hush();
+    if (s.quake && t >= c.bang + 2.2 && !c.quaked) { c.quaked = true; sound.quake(s.quake, c.from); }
+    if (s.fire && t >= c.bang + 5) sound.fire(s.fire);
+    if (c.shockAt && t >= c.shockAt && !c.shaken) sound.shock({ power: e.shake, az: c.from, echoes: s.echoes, effects: s.effects, thing: c.set.az });
     if (t >= c.bang + 1.2 && !c.said) {
       c.said = true;
       if (e.kind === 'graze') say('It climbs back out of the atmosphere and returns to space.');
@@ -464,7 +515,9 @@
       c.shaken = true;
       say(`Shock wave: ${fmtDelay(c.realShock)} after the flash.` + (e.kind === 'global' ? ' Ejecta is raining back across the whole sky.' : ''));
     }
-    const k = c.shockAt && t >= c.shockAt ? Math.exp(-(t - c.shockAt) * 1.5) * e.shake : 0;
+    const since = t - c.bang - 2.2;
+    const k = (c.shockAt && t >= c.shockAt ? Math.exp(-(t - c.shockAt) * 1.1) * e.shake * 1.25 : 0)
+      + (s.quake && since > 0 && since < 6 ? 0.16 * s.quake * Math.sin(since / 6 * Math.PI) : 0);
     if (!reduced.matches && k > 0.01) {
       const u = t * 38, a = 13 * k;
       shake(`translate(${(a * Math.sin(u) * Math.cos(u * 0.37)).toFixed(1)}px, ${(a * Math.cos(u * 1.21)).toFixed(1)}px) rotate(${(0.5 * k * Math.sin(u * 0.83)).toFixed(2)}deg) scale(${(1 + 0.05 * k).toFixed(3)})`);
@@ -613,7 +666,7 @@
     ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
   }
 
-  window.famousImpacts = { EVENTS, SCENES,
+  window.famousImpacts = { EVENTS, SCENES, sound,
     // jump the running replay to a moment (seconds) and hold it there; for looking at single frames
     hold(t) { if (!cur?.real) return; cancelAnimationFrame(raf); for (cur.t = Math.max(0, t - 2); cur.t < t; cur.t += 0.03) direct(cur); cur.t = t; direct(cur); },
     play: id => { const e = EVENTS.find(x => x.id === id); if (e) play(e); }, stop: () => stop() };
