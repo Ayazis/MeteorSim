@@ -84,17 +84,28 @@
 uniform sampler2D uGroundTex, uTreeTex;
 uniform sampler2D uMirror;      // the finished sky at half size, for the lake to reflect
 uniform vec4 uScene;            // snow 0..1, dry 0..1, turn of the land (degrees), mist 0..1
-const float D = 57.2957795;
+// For the famous impacts: what stands close by and the blast that crosses the land. All in metres.
+uniform vec4 uNear;             // x, y, heading, kind: 0 nothing, 1 car, 2 cabin, 3 mud house, 4 mammoths, 5 sauropod
+uniform vec4 uNearB;            // radius of dry ground under it, radius of the group, alarm lights, lamplight
+uniform vec3 uPaint;
+uniform vec4 uWood[6];          // trees: x, y, height, seed
+uniform vec4 uWave;             // direction it comes from, metres still to go (below 0: past), strength
+uniform vec2 uWaveB;            // 0..1 how far the forest has been flattened, highest altitude anything reaches (degrees)
+const float D = 57.2957795, D57 = 57.2957795;
+float gSunVis = 1.0, gFlashVis = 1.0;
+float gEye = 2.4;               // height of the eye; below the ground for the view mirrored in the lake
 
 vec3 gSun, gMoon, gAmb, gFog, gH, gSide;
 float gPx;
 
 vec3 lit(vec3 albedo, vec3 n, float open) {
   return albedo * (gAmb * (0.6 + 0.4 * n.z) * open
-    + gSun * max(dot(n, uSunDir), 0.0) * open
+    + gSun * max(dot(n, uSunDir), 0.0) * open * gSunVis
     + gMoon * max(dot(n, uMoonDir), 0.0) * open
-    + uFlashCol * (max(dot(n, uFlashDir), 0.0) + 0.10 * open));
+    + uFlashCol * (max(dot(n, uFlashDir), 0.0) * gFlashVis + 0.10 * open));
 }
+// Azimuth in the land's own frame, degrees. It wraps behind you as you face the lake, out of the way.
+float landAzimuth(float az) { return mod(az * D - uScene.z + 60.0, 360.0) - 60.0; }
 vec4 ridge(float x) {
   float f = fract(x / 360.0) * 3600.0;
   int i = int(f), row = int(uScene.y + 0.5);
@@ -107,6 +118,8 @@ float ribs(vec2 p) {   // ridged noise: sharp crests, smooth gullies
   return v;
 }
 
+float lean(float id, float metres);   // below: how a tree gives to the blast
+
 // One tree: how much of the pixel it covers. dx in half widths, v its height 0..1.
 // shade: x how open to the sky this bit is, y which way it faces (-1 left .. 1 right).
 float tree(vec4 t, float dx, float v, float px, float id, out vec2 shade) {
@@ -115,15 +128,16 @@ float tree(vec4 t, float dx, float v, float px, float id, out vec2 shade) {
   if (v > 1.03) return 0.0;
   if (t.w < 0.86) {
     // conifer: whorls of drooping branches, wide at their lower edge, ragged with twigs
-    float whorls = 9.0 + floor(k * 8.0);
-    float y = v * whorls + abs(dx) * (0.9 + k) + 0.5 * n2(vec2(dx * 3.0 + id * 9.1, v * whorls));
+    float closer = 1.0 - smoothstep(0.02, 0.07, soft);      // seen from near by: more, finer and less even branches
+    float whorls = (9.0 + floor(k * 8.0)) * (1.0 + 1.1 * closer);
+    float y = v * whorls + abs(dx) * (0.9 + k) * (1.0 + closer) + (0.5 + 1.1 * closer) * n2(vec2(dx * 3.0 + id * 9.1, v * whorls * (1.0 - 0.45 * closer)));
     float s = fract(y);
     float twig = n2(vec2(dx * 26.0 + id * 31.0, v * whorls * 7.0));
     float w = pow(max(1.0 - v, 0.0), 0.92) * (0.58 + 0.46 * (1.0 - s)) + 0.02;
-    w *= 0.78 + 0.44 * twig;
+    w *= 0.78 + 0.44 * twig - closer * (0.20 * n2(vec2(sign(dx) * 7.0 + id, v * 9.0)) + 0.30 * (n2(vec2(dx * 60.0 + id, v * whorls * 11.0)) - 0.4));
     w = max(w, 0.035 * step(v, 1.0));
     float cover = 1.0 - smoothstep(w - soft, w + soft, abs(dx));
-    cover *= 1.0 - 0.55 * smoothstep(0.62, 0.9, s) * smoothstep(0.25, 1.0, abs(dx) / w) * (1.0 - smoothstep(0.0, 0.25, soft));
+    cover *= 1.0 - (0.55 + 0.4 * closer) * smoothstep(0.62, 0.9, s) * smoothstep(0.25, 1.0, abs(dx) / w) * (1.0 - smoothstep(0.0, 0.25, soft));
     shade = vec2((0.25 + 0.75 * (1.0 - s)) * (0.35 + 0.65 * v) * (0.6 + 0.8 * twig), clamp(dx / w, -1.0, 1.0));
     return cover;
   }
@@ -150,8 +164,11 @@ vec4 scenery(float x, float a) {
         int c = int(mod(cell + float(j), 1440.0));
         vec4 t = texelFetch(uTreeTex, ivec2(c, row), 0);
         if (t.y <= 0.0) continue;
+        float who = fract(float(c) * 0.618 + float(row) * 0.37);
+        t.y *= 1.0 - uWaveB.x * (0.55 + 0.4 * who) * smoothstep(who * 0.6, who * 0.6 + 0.4, uWaveB.x);
         float at = (float(c) + t.x) * 0.25;
         float off = mod(x - at + 540.0, 360.0) - 180.0;
+        if (uWave.w > 0.0) off += (a - g.z) * (lean(float(c), 400.0) * (0.35 * sin(uTime * 11.0 + who * 40.0) + 0.6 * dot(-uWave.xy, gSide.xy)) + uWaveB.x * (who - 0.5) * 2.2);
         if (abs(off) > t.z * 1.35) continue;
         vec2 sh;
         float id = float(c) + 1440.0 * float(row);
@@ -213,6 +230,246 @@ vec4 scenery(float x, float a) {
   return acc;
 }
 
+
+// ---- things close by, for scale: a car, a cabin, animals. Metres, x y on the ground, z up from it.
+float box(vec3 p, vec3 b, float r) { vec3 q = abs(p) - b + r; return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0) - r; }
+float limb(vec3 p, vec3 a, vec3 b, float ra, float rb) {
+  vec3 pa = p - a, ba = b - a; float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+  return length(pa - ba * h) - mix(ra, rb, h);
+}
+float egg(vec3 p, vec3 r) { float k = length(p / r); return k * (k - 1.0) / max(length(p / (r * r)), 1e-4); }
+float melt(float a, float b, float k) { float h = max(k - abs(a - b), 0.0) / k; return min(a, b) - h * h * k * 0.25; }
+vec2 nearer(vec2 a, vec2 b) { return a.x < b.x ? a : b; }
+
+vec2 car(vec3 p) {   // 1 paint, 2 glass, 3 tyre, 4 trim, 5 lamp, 6 tail lamp
+  vec3 q = p - vec3(0.0, 0.0, 0.66);
+  q.y *= 1.0 + 0.07 * q.x * q.x * 0.2;
+  float body = box(q, vec3(2.18, 0.86, 0.33), 0.17);
+  vec3 c = p - vec3(-0.18, 0.0, 1.10);
+  c.x *= 1.0 + 0.55 * (c.z + 0.25); c.y *= 1.0 + 0.22 * (c.z + 0.3);
+  float top = box(c, vec3(1.32, 0.78, 0.34), 0.15) * 0.8;
+  float d = melt(body, top, 0.12);
+  vec2 w = vec2(abs(p.x + 0.02) - 1.34, p.z - 0.33);
+  d = max(d, -(max(length(w) - 0.40, 0.62 - abs(p.y))));
+  float glass = step(1.02, p.z) * step(p.z, 1.34) * step(top, body + 0.02);
+  float post = max(step(abs(abs(p.x + 0.20) - 0.02), 0.045), step(1.30, abs(p.x + 0.2) + 0.55 * (p.z - 1.0)) * step(0.60, abs(p.y)));
+  float m = glass > 0.5 && post < 0.5 ? 2.0 : 1.0;
+  if (abs(p.x) > 2.05 && abs(p.z - 0.72) < 0.085 && abs(p.y) > 0.42) m = p.x > 0.0 ? 5.0 : 6.0;
+  if (p.z < 0.42 && abs(p.x) > 1.9) m = 4.0;
+  vec2 r = vec2(d, m);
+  float tyre = max(length(w) - 0.325, abs(abs(p.y) - 0.76) - 0.11);
+  r = nearer(r, vec2(tyre - 0.01, length(w) < 0.19 ? 4.0 : 3.0));
+  // a power pole with its cross-arm and a street lamp
+  vec3 k = p - vec3(-3.6, 4.2, 0.0);
+  float pole = limb(k, vec3(0.0), vec3(0.0, 0.0, 8.4), 0.13, 0.09);
+  pole = min(pole, box(k - vec3(0.0, 0.0, 7.8), vec3(0.06, 1.1, 0.07), 0.02));
+  pole = min(pole, limb(k, vec3(0.0, 0.0, 6.5), vec3(0.0, -1.7, 7.1), 0.045, 0.04));
+  pole = min(pole, box(k - vec3(0.0, -1.9, 7.08), vec3(0.13, 0.30, 0.06), 0.04));
+  return nearer(r, vec2(pole, 7.0));
+}
+float fence(vec3 p, float n) {
+  float i = clamp(floor(p.x / 2.4 + 0.5), -n, n);
+  vec3 q = vec3(p.x - i * 2.4, p.y, p.z);
+  q.x += 0.05 * sin(i * 7.0) * q.z;
+  float d = limb(q, vec3(0.0), vec3(0.0, 0.0, 1.15 + 0.08 * sin(i * 5.3)), 0.06, 0.05);
+  float along = abs(p.x) - n * 2.4;
+  d = min(d, max(length(vec2(p.y - 0.05, p.z - 0.92)) - 0.04, along));
+  return min(d, max(length(vec2(p.y - 0.05, p.z - 0.50)) - 0.04, along));
+}
+vec2 cabin(vec3 p, bool mud) {   // 8 wall, 9 roof, 10 window, 7 wood
+  float d, m = 8.0;
+  if (mud) {
+    d = box(p - vec3(0.0, 0.0, 1.25), vec3(3.3, 2.1, 1.28), 0.14) - 0.03 * n3(p * 1.7);
+    vec3 q = p - vec3(3.9, -0.4, 0.55);
+    d = min(d, box(q, vec3(1.0, 1.5, 0.55), 0.12) - 0.05 * n3(p * 3.0));
+  } else {
+    d = box(p - vec3(0.0, 0.0, 1.35), vec3(3.4, 2.5, 1.36), 0.05) - 0.035 * abs(sin(p.z * 13.0));
+    d = min(d, max(max(abs(p.x) - 3.36, p.z + 0.78 * abs(p.y) - 4.55), 2.2 - p.z));
+  }
+  bool win = (abs(abs(p.x) - 1.55) < 0.42 && abs(p.z - 1.55) < 0.40 && abs(p.y) > 1.9) || (abs(p.y) < 0.45 && abs(p.z - 1.55) < 0.40 && abs(p.x) > 3.1);
+  if (win) m = 10.0;
+  vec2 r = vec2(d, m);
+  if (!mud) {
+    float slope = (p.z + 0.78 * abs(p.y) - 4.72) * 0.79;
+    r = nearer(r, vec2(max(max(abs(slope) - 0.10, abs(p.x) - 3.9), abs(p.y) - 3.1), 9.0));
+    r = nearer(r, vec2(box(p - vec3(1.7, 0.9, 4.5), vec3(0.34, 0.34, 0.95), 0.03), 8.0));
+  }
+  return nearer(r, vec2(fence(p - vec3(-7.0, -3.6, 0.0), 4.0), 7.0));
+}
+float mammoth(vec3 p) {
+  vec3 s = vec3(p.x, abs(p.y), p.z);
+  float sway = 0.12 * sin(uTime * 0.7 + p.x * 0.3);
+  float d = egg(p - vec3(-0.35, 0.0, 2.05), vec3(1.75, 0.98, 1.10));
+  d = melt(d, length(p - vec3(0.85, 0.0, 2.75)) - 0.72, 0.9);
+  d = melt(d, length(p - vec3(1.95, 0.0, 2.75)) - 0.58, 0.5);
+  d = melt(d, length(p - vec3(1.95, 0.0, 3.25)) - 0.36, 0.5);
+  d = melt(d, limb(p, vec3(2.35, 0.0, 2.55), vec3(2.85, sway, 1.45), 0.30, 0.19), 0.3);
+  d = melt(d, limb(p, vec3(2.85, sway, 1.45), vec3(2.70, sway * 2.0, 0.55), 0.19, 0.10), 0.15);
+  d = melt(d, limb(s, vec3(0.95, 0.52, 1.7), vec3(0.98, 0.52, 0.16), 0.42, 0.29), 0.4);
+  d = melt(d, limb(s, vec3(-1.45, 0.52, 1.6), vec3(-1.50, 0.52, 0.16), 0.46, 0.29), 0.4);
+  d = melt(d, limb(p, vec3(-2.0, 0.0, 2.1), vec3(-2.25, 0.0, 1.1), 0.10, 0.05), 0.2);
+  d = melt(d, egg(s - vec3(1.75, 0.60, 2.75), vec3(0.30, 0.10, 0.38)), 0.1);
+  return d - 0.10 * (n3(vec3(p.xy * 5.0, p.z * 1.6)) - 0.3);      // shaggy
+}
+float tusks(vec3 p) {
+  vec3 s = vec3(p.x, abs(p.y), p.z);
+  float d = limb(s, vec3(2.35, 0.30, 2.25), vec3(3.05, 0.55, 1.45), 0.11, 0.095);
+  d = min(d, limb(s, vec3(3.05, 0.55, 1.45), vec3(3.75, 0.48, 1.50), 0.095, 0.075));
+  return min(d, limb(s, vec3(3.75, 0.48, 1.50), vec3(4.10, 0.22, 2.10), 0.075, 0.035));
+}
+float sauropod(vec3 p) {
+  float t = uTime * 0.35, nod = sin(t) * 0.5, side = sin(t * 0.7) * 0.8;
+  vec3 s = vec3(p.x, abs(p.y), p.z);
+  float d = egg(p - vec3(-0.1, 0.0, 3.9), vec3(3.3, 1.45, 1.65));
+  d = melt(d, limb(p, vec3(2.4, 0.0, 4.5), vec3(5.6, side * 0.3, 7.2), 1.05, 0.58), 1.4);
+  d = melt(d, limb(p, vec3(5.6, side * 0.3, 7.2), vec3(8.3, side * 0.8, 10.2 + nod), 0.58, 0.36), 0.5);
+  d = melt(d, limb(p, vec3(8.2, side * 0.8, 10.3 + nod), vec3(9.3, side, 10.0 + nod), 0.38, 0.22), 0.3);
+  d = melt(d, limb(p, vec3(-2.6, 0.0, 4.1), vec3(-7.0, side * -0.4, 3.0), 1.05, 0.44), 1.4);
+  d = melt(d, limb(p, vec3(-7.0, side * -0.4, 3.0), vec3(-13.0, side * -1.6, 2.3), 0.44, 0.05), 0.4);
+  d = melt(d, limb(s, vec3(1.9, 0.92, 3.3), vec3(2.0, 0.92, 0.3), 0.66, 0.44), 0.6);
+  d = melt(d, limb(s, vec3(-1.9, 0.98, 3.3), vec3(-1.9, 0.98, 0.3), 0.76, 0.48), 0.6);
+  return d - 0.03 * n3(p * 4.0);
+}
+vec2 thing(vec3 w) {
+  float c = cos(uNear.z), s = sin(uNear.z);
+  vec3 p = vec3(w.xy - uNear.xy, w.z); p.xy = vec2(c * p.x + s * p.y, -s * p.x + c * p.y);
+  float k = uNear.w;
+  if (k < 1.5) return car(p);
+  if (k < 2.5) return cabin(p, false);
+  if (k < 3.5) return cabin(p, true);
+  if (k < 4.5) {   // a cow and her calf
+    vec3 q = (p - vec3(-5.2, -1.2, 0.0)) / 0.58;
+    float calf = mammoth(q) * 0.58;
+    vec2 r = vec2(min(mammoth(p), calf), 11.0);
+    return nearer(r, vec2(tusks(p), 12.0));
+  }
+  return vec2(sauropod(p), 13.0);
+}
+float groupSize() { return uNearB.y; }   // radius of a ball round the whole group, resting on the ground
+bool intoBall(vec3 o, vec3 d, out vec2 t) {
+  vec3 c = o - vec3(uNear.xy, groupSize() * 0.42);
+  float b = dot(c, d), h = b * b - dot(c, c) + groupSize() * groupSize();
+  if (h <= 0.0) return false;
+  h = sqrt(h); t = vec2(max(-b - h, 0.0), -b + h);
+  return t.y > 0.0;
+}
+// How a tree gives to the blast: a lean in metres per metre of height.
+float lean(float id, float metres) {
+  float since = (metres - uWave.z) / 150.0;
+  if (uWave.w <= 0.0 || since < 0.0) return 0.0;
+  float push = uWave.w * exp(-since * 0.55) * (0.75 + 0.25 * sin(since * 7.0 + id));
+  return push * 0.75 * smoothstep(0.0, 0.18, since);
+}
+// How much direct light from L reaches point p past the things and trees close by.
+float lightAt(vec3 p, vec3 L, float foot) {
+  float vis = 1.0; vec2 t;
+  if (L.z < 0.012) return 1.0;
+  if (uNear.w > 0.5 && intoBall(p, L, t)) {
+    float x = t.x + 0.05;
+    for (int i = 0; i < 34; i++) {
+      float d = thing(p + L * x).x;
+      vis = min(vis, 0.5 + 0.5 * d / (0.016 * x + 0.7 * foot + 0.03));
+      x += clamp(d, 0.06, 4.0);
+      if (vis < 0.02 || x > t.y) break;
+    }
+    vis = clamp(vis, 0.0, 1.0); vis *= vis * (3.0 - 2.0 * vis);
+  }
+  float flat2 = dot(L.xy, L.xy);
+  for (int i = 0; i < 6; i++) {
+    vec4 w = uWood[i];
+    if (w.z <= 0.0) continue;
+    vec2 to = w.xy - p.xy;
+    float s = dot(to, L.xy) / flat2;
+    if (s <= 0.0) continue;
+    float z = p.z + L.z * s, wide = w.z * mix(0.34, 0.17, step(fract(w.w), 0.86));
+    if (z > w.z) continue;
+    float dx = (L.x * to.y - L.y * to.x) / sqrt(flat2);
+    vec2 sh;
+    vis *= 1.0 - 0.94 * tree(vec4(0.0, w.z, wide, fract(w.w)), dx / wide, z / w.z, 0.010 * s + foot * 0.6, w.w * 31.0, sh);
+  }
+  return vis;
+}
+vec4 over(vec4 front, vec4 back) { return front + back * (1.0 - front.a); }
+
+// The things and trees close by: colour and cover; far: how many metres away.
+vec4 closeBy(vec3 d, float a, out float away) {
+  vec4 acc = vec4(0.0); away = 1e5;
+  vec3 eye = vec3(0.0, 0.0, gEye), up = vec3(0.0, 0.0, 1.0);
+  float snow = uScene.x, flat1 = max(length(d.xy), 1e-4);
+  vec2 t;
+  if (uNear.w > 0.5 && intoBall(eye, d, t)) {
+    if (gEye < 0.0) t.x = max(t.x, -gEye / max(d.z, 1e-4));
+    float x = t.x + 0.02, best = 1e3, hit = -1.0, px = 1.0 / uFocal;
+    vec2 m = vec2(0.0);
+    for (int i = 0; i < 64; i++) {
+      m = thing(eye + d * x);
+      best = min(best, m.x / (x * px));
+      if (m.x < 0.25 * x * px) { hit = x; break; }
+      x += m.x * 0.9;
+      if (x > t.y) break;
+    }
+    if (hit > 0.0) {
+      vec3 p = eye + d * hit;
+      vec2 e = vec2(max(0.012, hit * px * 0.7), 0.0);
+      vec3 n = normalize(vec3(thing(p + e.xyy).x - thing(p - e.xyy).x, thing(p + e.yxy).x - thing(p - e.yxy).x, thing(p + e.yyx).x - thing(p - e.yyx).x));
+      float id = m.y, grain = n3(p * vec3(5.0, 5.0, 14.0)), shine = 0.0;
+      vec3 c = vec3(0.30), lamp = vec3(0.0);
+      if (id < 1.5) { c = uPaint; shine = 0.55; }
+      else if (id < 2.5) { c = vec3(0.012, 0.015, 0.018); shine = 1.0; }
+      else if (id < 3.5) c = vec3(0.022);
+      else if (id < 4.5) { c = vec3(0.10); shine = 0.2; }
+      else if (id < 5.5) { c = vec3(0.45); shine = 0.6; lamp = vec3(1.0, 0.42, 0.05) * 5.0 * uNearB.z; }
+      else if (id < 6.5) { c = vec3(0.25, 0.015, 0.01); shine = 0.4; lamp = vec3(1.0, 0.16, 0.02) * 4.0 * uNearB.z; }
+      else if (id < 7.5) c = vec3(0.17, 0.13, 0.10) * (0.6 + 0.7 * grain);
+      else if (id < 8.5) c = uPaint * (0.55 + 0.75 * grain);
+      else if (id < 9.5) c = vec3(0.13, 0.10, 0.08) * (0.6 + 0.7 * grain);
+      else if (id < 10.5) { c = vec3(0.02); shine = 0.8; lamp = vec3(1.0, 0.55, 0.20) * 0.9 * uNearB.w; }
+      else if (id < 11.5) c = vec3(0.105, 0.060, 0.036) * (0.45 + 1.0 * grain);
+      else if (id < 12.5) c = vec3(0.62, 0.55, 0.42);
+      else c = mix(vec3(0.17, 0.15, 0.12), vec3(0.30, 0.25, 0.18), smoothstep(0.2, -0.6, n.z)) * (0.7 + 0.5 * n3(p * 2.2));
+      float top = snow * smoothstep(0.45, 0.8, n.z + 0.15 * (grain - 0.5));
+      c = mix(c, vec3(0.50, 0.55, 0.62), top); shine *= 1.0 - top;
+      float open = clamp(0.35 + 0.65 * thing(p + n * 0.5).x / 0.5, 0.3, 1.0) * (0.7 + 0.3 * clamp(p.z, 0.0, 1.0));
+      vec3 o = p + n * (0.04 + e.x);
+      gSunVis = dot(n, uSunDir) > 0.0 && uSunDir.z > -0.02 ? lightAt(o, uSunDir, 0.01) : 1.0;
+      gFlashVis = dot(n, uFlashDir) > 0.0 && dot(uFlashCol, vec3(1.0)) > 0.01 ? lightAt(o, uFlashDir, 0.01) : 1.0;
+      vec3 col = lit(c, n, open);
+      if (shine > 0.0) {
+        vec3 r = reflect(d, n); float f = 0.04 + 0.96 * pow(1.0 - max(dot(-d, n), 0.0), 5.0);
+        vec3 env = r.z > 0.0 ? atmosphere(r) : gAmb * 0.15;
+        float spark = pow(max(dot(r, uFlashDir), 0.0), 500.0) * gFlashVis;
+        col += shine * (f * env + uFlashCol * spark * 1.5 + gSun * pow(max(dot(r, uSunDir), 0.0), 600.0) * gSunVis * 6.0);
+      }
+      gSunVis = gFlashVis = 1.0;
+      away = hit * flat1;
+      acc = vec4(col + lamp, 1.0);
+    } else if (best < 1.0) {   // grazing: part of the pixel, so edges stay smooth
+      acc = vec4(gAmb * 0.05, 1.0) * (1.0 - best) * 0.8;
+      away = length(uNear.xy);
+    }
+  }
+  for (int i = 0; i < 6; i++) {
+    vec4 w = uWood[i];
+    if (w.z <= 0.0) continue;
+    float D0 = length(w.xy), ahead = dot(w.xy, gH.xy);
+    if (ahead <= 0.0) continue;
+    float z = gEye + D0 * d.z / flat1, wide = w.z * mix(0.34, 0.17, step(fract(w.w), 0.86));
+    if (z < 0.0 || z > w.z * 1.03) continue;
+    float id = w.w * 31.0, bend = lean(id, D0) * z * z / w.z;
+    float dx = -(gH.x * w.y - gH.y * w.x) - bend * dot(-uWave.xy, gSide.xy) - bend * 0.25 * sin(uTime * 13.0 + id);
+    vec2 sh;
+    float cover = tree(vec4(0.0, w.z, wide, fract(w.w)), dx / wide, z / w.z * (1.0 + 0.3 * lean(id, D0)), gPx / D57 * D0, id, sh);
+    if (cover <= 0.003) continue;
+    vec3 n = normalize(-gH * 0.6 + gSide * sh.y * 0.9 + up * (0.15 + 0.5 * sh.x));
+    float fine = n2(vec2(dx * 9.0 + id, z * 11.0)) * 0.6 + n2(vec2(dx * 31.0, z * 27.0)) * 0.4;
+    vec3 leaf = mix(vec3(0.022, 0.040, 0.020), vec3(0.058, 0.076, 0.034), fine);
+    leaf = mix(leaf, vec3(0.48, 0.53, 0.60), snow * smoothstep(0.45, 0.85, sh.x + 0.5 * (fine - 0.5)) * 0.8 * (1.0 - smoothstep(0.0, 0.3, lean(id, D0))));
+    vec4 c = vec4(lit(leaf, n, 0.25 + 0.95 * sh.x), 1.0) * cover;
+    if (D0 < away) { acc = over(c, acc); if (cover > 0.5) away = D0; } else acc = over(acc, c);
+  }
+  return acc;
+}
+
 // The sky mirrored in the lake: the picture itself where the lens shows it, the computed sky elsewhere.
 vec3 mirrored(vec3 d) {
   vec3 plain = atmosphere(d);
@@ -226,8 +483,8 @@ void main() {
   float outside;
   vec3 d = sightLine((gl_FragCoord.xy - 0.5 * uRes) / uFocal, outside);
   float a = asin(clamp(d.z, -1.0, 1.0)) * D;
-  if (a > 14.0) discard;
-  float az = atan(d.x, d.y), x = az * D - uScene.z;
+  if (a > max(14.0, uWaveB.y)) discard;
+  float az = atan(d.x, d.y), x = landAzimuth(az);
   float snow = uScene.x, dry = uScene.y;
   gH = vec3(sin(az), cos(az), 0.0); gSide = vec3(cos(az), -sin(az), 0.0);
   gPx = 0.75 * D / uFocal;
@@ -236,8 +493,45 @@ void main() {
   gAmb = mix(vec3(dot(amb, vec3(0.3, 0.5, 0.2))), amb, 0.7) * 1.25 + vec3(0.0020, 0.0026, 0.0038);
   gFog = atmosphere(normalize(gH + vec3(0.0, 0.0, 0.022)));
 
-  vec4 s = a > -0.1 ? scenery(x, a) : vec4(0.0);
-  if (a > 0.0) { if (s.a <= 0.0) discard; outColor = s; return; }
+  // The blast front: a wall of dust, snow or spray racing in, seen from the side it comes from.
+  vec4 wall = vec4(0.0); float wallAt = 1e5;
+  float facing = dot(gH.xy, uWave.xy);
+  if (uWave.w > 0.0 && uWave.z > 1.5 && facing > 0.06) {
+    wallAt = uWave.z / facing;
+    float roll = uTime * 3.0;
+    float across = wallAt * tan(acos(clamp(facing, 0.0, 1.0))) * sign(dot(gSide.xy, uWave.xy));
+    float z = 2.4 + wallAt * tan(a / D);
+    float lumps = n2(vec2(across * 0.045, 3.0)) * 0.6 + n2(vec2(across * 0.16, roll * 0.5)) * 0.4;
+    float tall = uWave.w * (5.0 + 17.0 * lumps) * smoothstep(620.0, 380.0, uWave.z);
+    vec2 q = vec2(across * 0.11, z * 0.14 - roll);
+    float billow = abs(2.0 * n2(q) - 1.0) * 0.5 + abs(2.0 * n2(q * 2.3 + 4.0) - 1.0) * 0.3 + abs(2.0 * n2(q * 5.1) - 1.0) * 0.2;
+    float thickness = clamp((1.0 - z / max(tall, 0.01)) * 2.2 + (billow - 0.45) * 2.2, 0.0, 1.0) * smoothstep(-0.3, 0.6, z);
+    vec3 dust = mix(mix(vec3(0.15, 0.14, 0.12), vec3(0.40, 0.29, 0.20), dry), vec3(0.50, 0.55, 0.62), snow);
+    wall = vec4(mix(lit(dust, normalize(vec3(-uWave.xy * 0.5, 0.8)), 0.5 + 0.7 * billow), gFog, (1.0 - exp(-wallAt / 900.0))), 1.0) * thickness * min(1.0, uWave.w * 1.4);
+  }
+  // ... and once it has hit: everything streams past for a few seconds.
+  vec4 veil = vec4(0.0);
+  if (uWave.w > 0.0 && uWave.z < 12.0) {
+    float since = max(-uWave.z / 150.0, 0.0);
+    float off = atan(dot(gSide.xy, uWave.xy), facing) * D;       // degrees from where it came
+    vec2 run = vec2(off * 0.16 + dot(-uWave.xy, gSide.xy) * uTime * 5.0, a * 0.16 + since * 0.8);
+    float gust = n2(run) * 0.5 + n2(run * vec2(2.1, 3.0) + 7.0) * 0.3 + n2(run * vec2(4.0, 9.0) + 3.0) * 0.2;
+    vec3 dust = mix(mix(vec3(0.15, 0.14, 0.12), vec3(0.40, 0.29, 0.20), dry), vec3(0.50, 0.55, 0.62), snow);
+    float k = uWave.w * smoothstep(12.0, -12.0, uWave.z) * exp(-since / 1.9) * (0.35 + 0.95 * gust) * (1.0 - smoothstep(25.0, 75.0, a));
+    k = clamp(k * 1.25, 0.0, 0.95);
+    veil = vec4(dust * (gAmb * 1.3 + gSun * 0.45 + uFlashCol * 0.2), 1.0) * k;
+  }
+  float away;
+  vec4 close = closeBy(d, a, away);
+
+  vec4 s = a > -0.1 && a < 14.0 ? scenery(x, a) : vec4(0.0);
+  if (a > 0.0) {
+    vec4 o = over(wall, s);
+    o = away < wallAt ? over(close, o) : over(wall, over(close, s));
+    o = over(veil, o);
+    if (o.a <= 0.0) discard;
+    outColor = o; return;
+  }
 
   // The ground plane, seen from 2.4 m up.
   float r = 2.4 / max(tan(-a / D), 0.0035);
@@ -245,6 +539,16 @@ void main() {
   float foot = r * r / 2.4 / uFocal + r / uFocal;               // metres of ground per pixel
   vec2 lakeward = vec2(sin(2.1), cos(2.1));
   float shore = dot(p, lakeward) - 8.5 - 3.5 * n2(p * 0.16 + 3.0) - 0.8 * n2(p * 0.9);
+  vec3 ground = vec3(gH.xy * r, 0.0);                           // the same point, turned to the compass
+  float spit = 1e4;                                             // what stands close by stands on a spit of land
+  if (uNear.w > 0.5) spit = length(ground.xy - uNear.xy) - uNearB.x - 4.0 * n2(p * 0.13);
+  for (int i = 0; i < 6; i++) if (uWood[i].z > 0.0) spit = melt(spit, length(ground.xy - uWood[i].xy) - 7.5 - 4.0 * n2(p * 0.17 + 5.0), 26.0);
+  shore = melt(shore, spit, 9.0);
+  if (r < 260.0) {
+    if (uSunDir.z > 0.0) gSunVis = lightAt(ground, uSunDir, foot);
+    if (dot(uFlashCol, vec3(1.0)) > 0.02) gFlashVis = lightAt(ground, uFlashDir, foot);
+  }
+  float under = uNear.w > 0.5 && length(ground.xy - uNear.xy) < groupSize() ? clamp(0.25 + 0.75 * thing(ground + vec3(0.0, 0.0, 0.25)).x / 0.9, 0.3, 1.0) : 1.0;
   float bank = -0.42 - 0.16 * n2(vec2(x * 1.7, 4.0)) - 0.05 * n2(vec2(x * 12.0, 1.0));   // the far shore, degrees
   float water = dry > 0.5 ? 0.0 : smoothstep(-0.12, 0.12, shore) * (1.0 - smoothstep(bank - 0.02, bank + 0.02, a));
 
@@ -271,14 +575,15 @@ void main() {
     soil = mix(soil, vec3(0.50, 0.55, 0.62) * (0.86 + 0.2 * n), snow);
     float ex = mix(0.0, (n2(p * 1.6 + vec2(0.3, 0.0)) - n2(p * 1.6)), f2), ey = mix(0.0, (n2(p * 1.6 + vec2(0.0, 0.3)) - n2(p * 1.6)), f2);
     vec3 nn = normalize(vec3(-ex, -ey, 1.0) * vec3(0.9, 0.9, 1.0));
-    col = lit(soil, nn, 0.75 + 0.35 * n);
+    col = lit(soil, nn, (0.75 + 0.35 * n) * under);
   }
   if (water > 0.0) {
     float calm = 1.0 - smoothstep(0.02, 0.6, foot);
     float t = uTime * 0.35;
     vec2 q = p * 0.9;
     float w1 = n2(q + t) - n2(q + vec2(0.35, 0.1) + t), w2 = n2(q * 2.7 - t * 1.6) - n2(q * 2.7 + vec2(0.35, 0.1) - t * 1.6);
-    float breeze = 0.35 + 1.1 * smoothstep(0.4, 0.75, n2(p * 0.014 + uTime * 0.01));   // patches of ruffled water
+    float blown = uWave.w * smoothstep(0.0, 30.0, dot(ground.xy, uWave.xy) - uWave.z) * exp(min(uWave.z, 0.0) / 150.0 / 2.5);
+    float breeze = 2.5 * blown + 0.35 + 1.1 * smoothstep(0.4, 0.75, n2(p * 0.014 + uTime * 0.01));   // patches of ruffled water
     vec3 n = normalize(vec3((w1 + 0.6 * w2) * 0.030 * calm * breeze, (w1 - 0.7 * w2) * 0.030 * calm * breeze, 1.0));
     vec3 rd = reflect(d, n);
     rd.z = max(rd.z, 0.0006);
@@ -293,26 +598,39 @@ void main() {
     float ra = asin(clamp(rd.z, -1.0, 1.0)) * D;
     if (ra < 13.0) {
       float px = gPx; gPx = px + spread * D * 0.7;
-      vec4 up = scenery(atan(rd.x, rd.y) * D - uScene.z, ra);
+      vec4 up = scenery(landAzimuth(atan(rd.x, rd.y)), ra);
       gPx = px;
       ref = mix(ref, up.a > 0.0 ? up.rgb / max(up.a, 0.001) : vec3(0.0), up.a);
+    }
+    if (snow < 0.5 && (uWood[0].z > 0.0 || uNear.w > 0.5)) {
+      float far2, sv = gSunVis, fv = gFlashVis; gEye = -2.4;
+      vec4 mine = closeBy(rd, ra, far2);
+      gEye = 2.4; gSunVis = sv; gFlashVis = fv;
+      if (far2 > r) ref = mine.rgb + ref * (1.0 - mine.a);
     }
     float fres = 0.02 + 0.98 * pow(1.0 - clamp(dot(-d, n), 0.0, 1.0), 5.0);
     vec3 deep = (gAmb * 0.7 + gSun * 0.12 * max(uSunDir.z, 0.0) + uFlashCol * 0.02) * vec3(0.012, 0.030, 0.034);
     vec3 lake = mix(deep, ref, fres);
+    float foam = blown * smoothstep(0.52, 0.78, n2(p * vec2(0.5, 0.5) + uTime) * 0.6 + n2(p * 1.9 - uTime * 2.0) * 0.4);
+    lake = mix(lake, lit(vec3(0.55), vec3(0.0, 0.0, 1.0), 1.0), foam * 0.7);
     // frozen and snowed over in winter
     float g1 = 1.0 - smoothstep(0.3, 2.0, foot * 0.9), g2 = 1.0 - smoothstep(0.3, 2.0, foot * 4.0);
     vec2 wind = mat2(0.8, 0.6, -0.6, 0.8) * p * vec2(0.35, 1.0);   // ridges the wind has cut
     float d1 = n2(wind * 0.5) - n2(wind * 0.5 + 0.2), d2 = (n2(wind * 1.7) - n2(wind * 1.7 + 0.2)) * g1, d3 = (n2(wind * 6.0) - n2(wind * 6.0 + 0.2)) * g2;
-    vec3 ice = lit(vec3(0.44, 0.50, 0.58) * (0.80 + 0.22 * n2(p * 0.05) + 0.12 * g1 * n2(wind * 1.7)), normalize(vec3((0.5 * d1 + d2 + 0.8 * d3) * 0.45, (0.5 * d1 - d2 + 0.6 * d3) * 0.45, 1.0)), 1.0);
+    vec3 ice = lit(vec3(0.44, 0.50, 0.58) * (0.80 + 0.22 * n2(p * 0.05) + 0.12 * g1 * n2(wind * 1.7)), normalize(vec3((0.5 * d1 + d2 + 0.8 * d3) * 0.45, (0.5 * d1 - d2 + 0.6 * d3) * 0.45, 1.0)), under);
     col = mix(col, mix(lake, ice, snow), water);
   }
   col = mix(col, gFog, (1.0 - exp(-r / 2600.0)) * 0.75);
   // a thin bank of mist over the water
   float mist = uScene.w * exp(-abs(a + 0.15) / 0.5) * (0.35 + 0.65 * n2(vec2(x * 0.5 + uTime * 0.01, a * 2.0)));
   col = mix(col, gFog * 1.15 + uFlashCol * 0.03, clamp(mist, 0.0, 0.7));
+  gSunVis = gFlashVis = 1.0;
   if (s.a > 0.0) col = mix(col, s.rgb / max(s.a, 0.001), s.a * smoothstep(-0.1, 0.0, a));
-  outColor = vec4(col, 1.0);
+  vec4 o = vec4(col, 1.0);
+  if (r > wallAt) o = over(wall, o);
+  o = over(close, o);
+  if (away > wallAt) o = over(wall, o);
+  outColor = over(veil, o);
 }`;
 
   window.Land = { TN, far, mid, near, terr, mesa, flat, terrDry, trees, CELLS, ROWS, ground, GW, FRAGMENT };
