@@ -56,6 +56,7 @@ uniform vec2 uPeak;             // where it burns hardest, and over how much of 
 uniform vec4 uTrail;            // width (km), two rolls 0/1, thickness, seconds it stays hot
 uniform vec3 uSmoke;            // its colour in white light
 uniform vec3 uHeadPos, uHeadLight;
+uniform float uSteps;
 
 float burnt(float s) {
   float x = (s - uPeak.x) / uPeak.y;
@@ -83,7 +84,7 @@ void main() {
   float gap = length(q0 - d * tr);
   if (gap > reach) return;
   float halfway = sqrt(reach * reach - gap * gap) / max(sqrt(den), 0.14);
-  const int N = 26;
+  int N = int(26.0 * uSteps);
   float dt = 2.0 * halfway / float(N), t = tr - halfway + dt * jitter();
   vec3 e1 = normalize(cross(ax, vec3(0.0, 0.0, 1.0))), e2 = cross(e1, ax);
   float hs = asin(clamp(uSunDir.z, -1.0, 1.0));
@@ -133,6 +134,7 @@ uniform vec4 uCap;              // height of the cap, its radius, radius of the 
 uniform vec4 uBlast;            // heat 0..1.., thickness, height and radius of the curtain of thrown-out rock
 uniform vec4 uForm;             // how flat the cap is, clock, size of the lumps (km), fade 0..1
 uniform vec3 uDust;
+uniform float uSteps;
 
 float shape(vec3 p, out vec2 k, out float y) {
   vec3 q = p - uG; y = dot(q, uUp);
@@ -176,7 +178,7 @@ void main() {
   q = sqrt(q);
   float t0 = max((-B - q) / A, 0.0), t1 = (-B + q) / A;
   if (t1 <= t0) return;
-  const int N = 46;
+  int N = int(46.0 * uSteps);
   float dt = (t1 - t0) / float(N), t = t0 + dt * jitter();
   vec3 moon = uMoonCol * 14.0;
   float hs = asin(clamp(dot(uSunDir, uUp), -1.0, 1.0));
@@ -225,6 +227,7 @@ uniform vec4 uBits[16];         // fragments: direction and brightness
 uniform vec4 uBitTails[16];     // where their tails end, and half size (radians)
 uniform vec4 uRain;             // ejecta falling back: amount, clock, 0, 0
 uniform vec3 uRainDir;          // it streams out of this direction
+uniform vec4 uFocus;            // direction and cosine: the head and every fragment lie within this cone
 uniform vec3 uGlow;             // heat glow of the whole sky
 
 // distance from d to the streak a..b, and how far along it (0 at a)
@@ -239,7 +242,9 @@ void main() {
   vec4 v = texture(uVolume, gl_FragCoord.xy / uRes);
   vec3 c = v.rgb;
   float px = 1.0 / uFocal;
-  if (uHead.x > 0.0) {
+  bool hot = dot(d, uFocus.xyz) > uFocus.w;
+  if (!hot && uRain.x <= 0.0 && v.a <= 0.0) discard;
+  if (hot && uHead.x > 0.0) {
     float size = max(uHead.y, 0.9 * px);
     vec2 s = streak(d, uHeadDir, uTailDir);
     float w = size * (1.0 - 0.72 * s.y);
@@ -248,7 +253,7 @@ void main() {
     float r = length(d - uHeadDir) / size;
     c += uHeadCol * uHead.x * (exp(-r * r * 0.9) + 0.012 / (1.0 + r * r * 0.35)) ;
   }
-  for (int i = 0; i < 16; i++) {
+  if (hot) for (int i = 0; i < 16; i++) {
     if (uBits[i].w <= 0.0) continue;
     float size = max(uBitTails[i].w, 0.75 * px);
     vec2 s = streak(d, uBits[i].xyz, uBitTails[i].xyz);
@@ -286,7 +291,7 @@ void main() {
   const kinds = {
     trail: { code: TRAIL, keys: ['A', 'B', 'go', 'age', 'span', 'sag', 'start', 'peak', 'trail', 'smoke', 'headPos', 'headLight'] },
     cloud: { code: CLOUD, keys: ['G', 'up', 'cap', 'blast', 'form', 'dust'] },
-    front: { code: FRONT, keys: ['head', 'headDir', 'tailDir', 'headCol', 'tailCol', 'bits', 'bitTails', 'rain', 'rainDir', 'glow'] },
+    front: { code: FRONT, keys: ['head', 'headDir', 'tailDir', 'headCol', 'tailCol', 'bits', 'bitTails', 'rain', 'rainDir', 'glow', 'focus'] },
   };
   const volume = new THREE.WebGLRenderTarget(1, 1, { depthBuffer: false, type: 1016 /* half float */, minFilter: 1006, magFilter: 1006 });
   // Made when first needed: these are the longest shaders, and most visits never play an impact.
@@ -295,6 +300,7 @@ void main() {
     if (!k.material) {
       k.own = {};
       for (const key of k.keys) k.own['u' + key[0].toUpperCase() + key.slice(1)] = { value: null };
+      if (kind !== 'front') k.own.uSteps = { value: 1 };
       if (kind === 'front') k.own.uVolume = { value: volume.texture };
       k.material = new THREE.RawShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: VS, fragmentShader: SKY_LIB + COMMON + k.code,
         uniforms: { ...sky, ...k.own }, depthTest: false, depthWrite: false, transparent: true, premultipliedAlpha: true });
@@ -307,18 +313,25 @@ void main() {
   }
   return {
     // Draw onto `picture`; step(material, target) is the sky renderer's full-screen draw.
-    render(state, picture, step) {
+    // level: how finely to draw (see LEVELS in skygl.js); redraw: false keeps the clouds of the last frame
+    render(state, picture, step, level, redraw) {
       const w = picture.width, h = picture.height, focal = sky.uFocal.value;
-      const shrink = Math.min(0.6, Math.sqrt((state.detail || 640000) / (w * h)));
+      const shrink = Math.min(level.cloud > 1e6 ? 1 : 0.6, Math.sqrt(level.cloud / (w * h)));
       const vw = Math.max(2, Math.round(w * shrink)), vh = Math.max(2, Math.round(h * shrink));
-      volume.setSize(vw, vh);
-      renderer.setRenderTarget(volume);
-      renderer.setClearAlpha(0);
-      renderer.clear(true, false, false);
-      sky.uRes.value.set(vw, vh); sky.uFocal.value = focal * vh / h;
-      if (state.trail && state.go > 0) step(fill(material('trail'), state), volume);
-      if (state.cloud) step(fill(material('cloud'), state), volume);
-      sky.uRes.value.set(w, h); sky.uFocal.value = focal;
+      if (redraw || volume.width !== vw || volume.height !== vh) {
+        volume.setSize(vw, vh);
+        renderer.setRenderTarget(volume);
+        renderer.setClearAlpha(0);
+        renderer.clear(true, false, false);
+        sky.uRes.value.set(vw, vh); sky.uFocal.value = focal * vh / h;
+        for (const kind of ['trail', 'cloud']) {
+          if (kind === 'trail' ? !(state.trail && state.go > 0) : !state.cloud) continue;
+          const mat = fill(material(kind), state);
+          kinds[kind].own.uSteps.value = level.steps;
+          step(mat, volume);
+        }
+        sky.uRes.value.set(w, h); sky.uFocal.value = focal;
+      }
       step(fill(material('front'), state), picture);
     },
     reset() { volume.dispose(); },

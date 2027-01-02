@@ -149,7 +149,7 @@ vec3 sunLight() {
 }
 
 // The light of the air itself in direction d, everything but the stars and what drifts in it.
-vec3 atmosphere(vec3 d) {
+vec3 air(vec3 d) {
   // Without the landscape there is no horizon to haze over: every direction is seen as if high up.
   float alt = uLand > 0.5 ? asin(clamp(d.z, -1.0, 1.0)) : 1.2;
   float az = atan(d.x, d.y);
@@ -239,6 +239,13 @@ vec3 atmosphere(vec3 d) {
   sky *= mix(vec3(1.0), vec3(1.0, 0.93, 0.82), (1.0 - smoothstep(0.0, 6.0, altd)) * 0.5);
   return sky;
 }
+// The same from a small map of the whole sky, drawn once per frame: it is smooth, so nothing is lost,
+// and looking it up costs a fraction. Across: azimuth; up: altitude, finest at the horizon.
+uniform sampler2D uAir;
+vec3 atmosphere(vec3 d) {
+  float h = asin(clamp(d.z, -1.0, 1.0)) / 1.5707963;
+  return textureLod(uAir, vec2(atan(d.x, d.y) / 6.2831853, 0.5 + 0.5 * sign(h) * sqrt(abs(h))), 0.0).rgb;
+}
 `;
 
   const FS = `${SKY_LIB}
@@ -274,8 +281,9 @@ void main() {
   float alt = uLand > 0.5 ? asin(clamp(d.z, -1.0, 1.0)) : 1.2;
   float altd = degrees(alt);
 
+  if (uLand > 0.5 && altd < -0.7) { outColor = vec4(uGround, 1.0); return; }   // the land covers this
   vec3 star = vec3(0.0);
-  if (uHasTex > 0.5) {
+  if (uHasTex > 0.5 && uThresh < 1.5) {   // by day not one star gets through
     // horizon -> equator
     float sl = sin(uLat), cl = cos(uLat);
     float dec = asin(clamp(sl * d.z + cl * d.y, -1.0, 1.0));
@@ -307,13 +315,16 @@ void main() {
 
     // Scintillation: every star flickers on its own, more so low in the sky.
     float am = airmass(alt);
+    float tw = 1.0; vec3 chroma = vec3(1.0);
+    if (max(pts.r, max(pts.g, pts.b)) > 0.004) {              // only where there is a star to twinkle
     vec2 cell = floor(uv * vec2(2048.0, 1024.0));
     float low = clamp((am - 1.0) / 5.0, 0.0, 1.0);
     float amp = 0.1 + 0.45 * low;
     float fq = 6.0 + 9.0 * hash(cell + 7.3), ph = 6.2831 * hash(cell);
-    float tw = 1.0 + amp * 0.6 * (sin(uTime * fq + ph) + 0.6 * sin(uTime * fq * 1.73 + ph * 2.0));
+    tw = 1.0 + amp * 0.6 * (sin(uTime * fq + ph) + 0.6 * sin(uTime * fq * 1.73 + ph * 2.0));
     // Low down, each colour scintillates on its own, so bright stars flash red, green and blue.
-    vec3 chroma = 1.0 + low * 0.5 * vec3(sin(uTime * fq * 2.1 + ph * 3.0), sin(uTime * fq * 2.6 + ph * 5.0), sin(uTime * fq * 3.1 + ph * 7.0));
+    chroma = 1.0 + low * 0.5 * vec3(sin(uTime * fq * 2.1 + ph * 3.0), sin(uTime * fq * 2.6 + ph * 5.0), sin(uTime * fq * 3.1 + ph * 7.0));
+    }
     star = base + pts * uStarBoost * tw * chroma;
 
     // Light pollution: the faint end sinks into the bright sky.
@@ -363,6 +374,26 @@ void main() {
   outColor = vec4(col, 1.0);
 }`;
 
+
+  const AIR = `${SKY_LIB}
+uniform vec2 uAirSize;
+void main() {
+  vec2 p = gl_FragCoord.xy / uAirSize;
+  float az = p.x * 6.2831853, v = p.y * 2.0 - 1.0, h = sign(v) * v * v * 1.5707963;
+  outColor = vec4(air(vec3(sin(az) * cos(h), cos(az) * cos(h), sin(h))), 1.0);
+}`;
+  const LAY = `
+precision highp float;
+uniform sampler2D uFrom; uniform vec2 uInto;
+out vec4 outColor;
+void main() { outColor = texture(uFrom, gl_FragCoord.xy * uInto); }`;
+  // Quarter size in one go: four soft taps cover the 4 x 4 pixels.
+  const QUARTER = `
+precision highp float;
+uniform sampler2D uFrom; uniform vec2 uStep; uniform float uFirst;
+out vec4 outColor;
+vec3 tap(vec2 o) { return min(texture(uFrom, gl_FragCoord.xy * 4.0 * uStep + o * uStep).rgb, vec3(400.0)); }
+void main() { outColor = vec4((tap(vec2(-1, -1)) + tap(vec2(1, -1)) + tap(vec2(-1, 1)) + tap(vec2(1, 1))) * 0.25, 1.0); }`;
 
   // ---- the "film": what the bright picture becomes on screen
   const COPY = `
@@ -471,6 +502,7 @@ void main() {
     const camera = new THREE.Camera();
     const auroraTarget = new THREE.WebGLRenderTarget(1, 1, { depthBuffer: false });
     uniforms.uAurora = { value: auroraTarget.texture };
+    uniforms.uRipple = { value: 3 };
     uniforms.uPassSize = { value: new THREE.Vector2() };
     const auroraMaterial = new THREE.RawShaderMaterial({
       uniforms, vertexShader: VS, fragmentShader: auroraFragment, glslVersion: THREE.GLSL3,
@@ -482,16 +514,19 @@ void main() {
     // -> bloom -> film (exposure, roll-off, grain).
     const deep = renderer.extensions.has('EXT_color_buffer_float') || renderer.extensions.has('EXT_color_buffer_half_float');
     const HALF_FLOAT = 1016, UBYTE = 1009, LINEAR = 1006;
-    const target = () => {
-      const t = new THREE.WebGLRenderTarget(1, 1, { depthBuffer: false, type: deep ? HALF_FLOAT : UBYTE, minFilter: LINEAR, magFilter: LINEAR });
+    const target = (w = 1, h = 1) => {
+      const t = new THREE.WebGLRenderTarget(w, h, { depthBuffer: false, type: deep ? HALF_FLOAT : UBYTE, minFilter: LINEAR, magFilter: LINEAR });
       if (!deep) t.texture.colorSpace = THREE.SRGBColorSpace;
       return t;
     };
-    const picture = target(), mirror = target(), blooms = Array.from({ length: 6 }, target);
+    const picture = target(), mirror = target(), blooms = Array.from({ length: 6 }, () => target()), landLayer = target(), airMap = target(384, 192);
+    airMap.texture.wrapS = THREE.RepeatWrapping;
     const filter = (fragmentShader, uniforms, extra) => new THREE.RawShaderMaterial({ uniforms, vertexShader: VS, fragmentShader,
       glslVersion: THREE.GLSL3, depthTest: false, depthWrite: false, ...extra });
     const v2 = () => ({ value: new THREE.Vector2() });
     const halve = filter(COPY, { uFrom: { value: null }, uStep: v2(), uFirst: { value: 0 } });
+    const quarter = filter(QUARTER, { uFrom: { value: null }, uStep: v2(), uFirst: { value: 0 } });
+    const lay = filter(LAY, { uFrom: { value: null }, uInto: v2() }, { transparent: true, premultipliedAlpha: true });
     const spread = filter(SPREAD, { uFrom: { value: null }, uStep: v2(), uInto: v2(), uGain: { value: 1 } }, { transparent: true, blending: 2 });
     const film = filter(FILM, { uFrom: { value: null }, uBloom: { value: null }, uInto: v2(), uTime: { value: 0 },
       uBloomGain: { value: 1 }, uFilm: { value: 1 }, uGrain: { value: 0 } });
@@ -499,7 +534,13 @@ void main() {
     uniforms.uGroundTex = { value: new THREE.Texture() };
     uniforms.uTreeTex = { value: new THREE.Texture() };
     uniforms.uMirror = { value: mirror.texture };
-    const landMaterial = new THREE.RawShaderMaterial({ uniforms, vertexShader: VS, fragmentShader: SKY_LIB + Land.FRAGMENT,
+    uniforms.uAir = { value: airMap.texture };
+    const airMaterial = filter(AIR, { ...uniforms, uAirSize: { value: new THREE.Vector2(384, 192) } });
+    // Two builds of the landscape: the plain one leaves out everything only an impact needs, which
+    // keeps it small; the second one is made when the first impact plays.
+    const landMaterials = [];
+    const landMaterial = close => landMaterials[close] ||= new THREE.RawShaderMaterial({ uniforms, vertexShader: VS,
+      fragmentShader: `#define CLOSE_BY ${close}\n` + SKY_LIB + Land.FRAGMENT,
       glslVersion: THREE.GLSL3, depthTest: false, depthWrite: false, transparent: true, premultipliedAlpha: true });
     let dataReady = false;
     function makeData() {   // the noise and the shape of the land; made again when a lost context comes back
@@ -538,7 +579,8 @@ void main() {
       const texture = uniforms.uSky.value;
       if (texture) texture.needsUpdate = true;
       auroraTarget.dispose();
-      for (const t of [picture, mirror, ...blooms]) t.dispose();
+      for (const t of [picture, mirror, landLayer, airMap, ...blooms]) t.dispose();
+      fresh = 0;
       dataReady = false;
       impact.reset();
       // the old GL objects are gone: start empty; tiles are fetched again (from the cache) as needed
@@ -552,7 +594,7 @@ void main() {
       texture.flipY = false;
       texture.colorSpace = THREE.SRGBColorSpace;
       texture.wrapS = THREE.RepeatWrapping;
-      texture.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+      texture.anisotropy = Math.min(phone ? 3 : 8, renderer.capabilities.getMaxAnisotropy());
       texture.needsUpdate = true;
       try {
         renderer.initTexture(texture);
@@ -805,33 +847,78 @@ void main() {
       renderer.render(scene, camera);
       mesh.material = material;
     }
-    // Slow machines draw the picture a little smaller and let the film step stretch it back.
-    // Measured from the frame rate; `quality` is what the last seconds allowed.
-    let quality = 1, slow = 0, lastFrame = 0, autoQuality = true, before = 0;
-    function watchSpeed() {
-      const now = performance.now(), ms = now - lastFrame;
-      lastFrame = now;
-      if (!autoQuality || ms > 400 || document.hidden) return;
-      slow = Math.max(0, slow + (ms > 30 ? 1 : -1.5));
-      if (slow > 45 && quality > 0.5) { quality = Math.max(0.5, quality - 0.17); slow = 0; }
+    // How much to spend, from the lightest to the richest. size: scale of the picture; cloud: pixels for
+    // smoke and dust; steps: how finely those are sampled; every: the land and the clouds are redrawn
+    // once in so many frames while you hold still (the sky, meteors and fireball always are); ripple:
+    // samples per reflection; halo: whether the bloom starts at half size (else at a quarter).
+    const phone = matchMedia('(pointer: coarse)').matches;
+    const LEVELS = [
+      { size: 0.50, cloud: 60e3, steps: 0.55, every: 3, ripple: 1, halo: false },
+      { size: 0.62, cloud: 110e3, steps: 0.7, every: 2, ripple: 1, halo: false },
+      { size: 0.80, cloud: 180e3, steps: 0.8, every: 2, ripple: 2, halo: false },
+      { size: 1, cloud: 300e3, steps: 1, every: 2, ripple: 2, halo: false },
+      { size: 1, cloud: 640e3, steps: 1, every: 1, ripple: 3, halo: true },
+      { size: 1, cloud: 1.5e6, steps: 1.7, every: 1, ripple: 5, halo: true },
+      { size: 1.5, cloud: 2.4e6, steps: 2, every: 1, ripple: 5, halo: true },   // finer than the screen, for clean edges
+    ];
+    // The level follows the measured frame rate: down when frames come late, up again when there is
+    // room. Plain skies and impacts each keep their own.
+    const ceiling = () => phone ? 4 : (window.devicePixelRatio || 1) < 1.5 ? 6 : 5;
+    const gear = { plain: { level: phone ? 3 : 4, top: 9 }, impact: { level: phone ? 2 : 4, top: 9 } };
+    let pace = 16.7, auto = true, lastFrame = 0, times = [], calm = 0, tried = null, mode = 'plain', rest = 0;
+    function watchSpeed(impactOn) {
+      const t = performance.now(), ms = t - lastFrame, was = mode;
+      if (ms < 1000) pace += (ms - pace) * 0.05;
+      lastFrame = t; mode = impactOn ? 'impact' : 'plain';
+      if (mode !== was) { times = []; calm = 0; tried = null; rest = 12; }   // the first frames also build shaders
+      if (!auto || document.hidden || ms > 1000) return;
+      if (rest > 0) { rest--; return; }
+      times.push(ms);
+      const late = times.length >= 8 && times.reduce((a, b) => a + b) > 900;    // really slow: don't wait for a full count
+      if (times.length < 30 && !late) return;
+      const typical = times.slice().sort((a, b) => a - b)[times.length >> 1], g = gear[mode];
+      times = [];
+      const go = (level, why) => { tried = { from: g.level, ms: typical, why }; g.level = level; rest = 6; calm = 0; };
+      if (tried?.why === 'down' && tried.ms > 21 && typical > tried.ms * 0.93) {
+        // Lighter but no faster: something else sets the pace (a battery saver, say). Take it back and stay.
+        g.level = tried.from; g.still = true; tried = null; return;
+      }
+      if (typical > 22 && !g.still) {
+        if (tried?.why === 'up') g.top = tried.from;          // that was too much; don't try it again
+        if (g.level > 0) go(Math.max(0, g.level - (typical > 45 ? 2 : 1)), 'down');
+        return;
+      }
+      tried = null;
+      if (typical < 18.5 && ++calm >= 5 && g.level < Math.min(ceiling(), g.top)) go(g.level + 1, 'up');
     }
+    let fresh = 0, seenView = '';   // frames the land layer is still good for
     function render(u) {
       if (lost) return;
-      watchSpeed();
-      if (u.impact && !before) before = quality;            // an impact is heavier than a plain sky:
-      else if (!u.impact && before) { if (autoQuality) quality = before; before = 0; slow = 0; }   // sharp again after it
+      watchSpeed(!!u.impact);
+      const now = LEVELS[Math.min(gear[mode].level, LEVELS.length - 1)];
       if (!dataReady) makeData();
       updateTiles(u);
       if (screen.x !== canvas.width || screen.y !== canvas.height) {
         screen.set(canvas.width, canvas.height);
         renderer.setSize(screen.x, screen.y, false);
       }
-      const w = Math.max(2, Math.round(screen.x * quality)), h = Math.max(2, Math.round(screen.y * quality));
+      const big = now.size > 1 ? Math.min(now.size, Math.sqrt(7e6 / (screen.x * screen.y))) : now.size, size1 = Math.max(Math.min(1, now.size), big);
+      const w = Math.max(2, Math.round(screen.x * size1)), h = Math.max(2, Math.round(screen.y * size1));
       const size = uniforms.uRes.value.set(w, h), scale = h / screen.y;
       picture.setSize(w, h);
       for (const { key, uniform } of bindings) uniform.value = u[key];
       uniforms.uFocal.value = u.focal * scale;
+      uniforms.uRipple.value = now.ripple;
       renderer.autoClear = false;
+      // While you look around everything is redrawn; holding still, the slow parts may take turns.
+      const view = [w, h, u.focal, u.curve, u.land, u.scene, ...u.F].join();
+      const held = view === seenView;
+      seenView = view;
+      if (!held || fresh <= 0) fresh = now.every;
+      fresh--;
+      const redraw = now.every === 1 || !held || fresh === now.every - 1;
+
+      step(airMaterial, airMap);
       if (u.auroraVisibility > 0) {
         const passSize = uniforms.uPassSize.value;
         passSize.set(Math.ceil(size.x / 2), Math.ceil(size.y / 2));
@@ -839,34 +926,55 @@ void main() {
         step(auroraMaterial, auroraTarget);
       }
       step(material, picture);
-      if (u.impact) impact.render(u.impact, picture, step);
+      // the clouds go in the frames between those of the land
+      if (u.impact) impact.render(u.impact, picture, step, now, now.every === 1 || !held || fresh === 0);
       renderer.setRenderTarget(picture);
       meteors.render(u.width, u.height);
 
-      const shrink = (from, fw, fh, into) => {
-        into.setSize(Math.max(1, fw >> 1), Math.max(1, fh >> 1));
-        halve.uniforms.uFrom.value = from.texture;
-        halve.uniforms.uStep.value.set(1 / fw, 1 / fh);
-        step(halve, into);
+      const shrink = (from, fw, fh, into, mat = halve, by = 1) => {
+        into.setSize(Math.max(1, fw >> by), Math.max(1, fh >> by));
+        mat.uniforms.uFrom.value = from.texture;
+        mat.uniforms.uStep.value.set(1 / fw, 1 / fh);
+        step(mat, into);
       };
       if (u.land) {
-        shrink(picture, w, h, mirror);
-        step(landMaterial, picture);
+        if (redraw && !u.scene[0] && !u.scene[1]) {          // ice and desert mirror nothing
+          if (now.halo) shrink(picture, w, h, mirror); else shrink(picture, w, h, mirror, quarter, 2);
+        }
+        const mat = landMaterial(u.near[3] > 0 || u.wood[2] > 0 || u.wave[3] > 0 ? 1 : 0);
+        if (now.every === 1) step(mat, picture);
+        else {
+          if (redraw) {
+            landLayer.setSize(w, h);
+            renderer.setRenderTarget(landLayer);
+            renderer.setClearAlpha(0);
+            renderer.clear(true, false, false);
+            step(mat, landLayer);
+          }
+          lay.uniforms.uFrom.value = landLayer.texture;
+          lay.uniforms.uInto.value.set(1 / w, 1 / h);
+          step(lay, picture);
+        }
       }
       let from = picture, fw = w, fh = h;
-      for (const b of blooms) { shrink(from, fw, fh, b); from = b; fw = Math.max(1, fw >> 1); fh = Math.max(1, fh >> 1); }
-      for (let i = blooms.length - 1; i > 0; i--) {
-        const a = blooms[i], b = blooms[i - 1];
+      const glows = now.halo ? blooms : blooms.slice(1);
+      for (const b of glows) {
+        const by = b === blooms[1] && !now.halo ? 2 : 1;
+        shrink(from, fw, fh, b, by === 2 ? quarter : halve, by);
+        from = b; fw = Math.max(1, fw >> by); fh = Math.max(1, fh >> by);
+      }
+      for (let i = glows.length - 1; i > 0; i--) {
+        const a = glows[i], b = glows[i - 1];
         spread.uniforms.uFrom.value = a.texture;
         spread.uniforms.uStep.value.set(1 / a.width, 1 / a.height);
         spread.uniforms.uInto.value.set(1 / b.width, 1 / b.height);
         step(spread, b);
       }
       const f = film.uniforms;
-      f.uFrom.value = picture.texture; f.uBloom.value = blooms[0].texture;
+      f.uFrom.value = picture.texture; f.uBloom.value = glows[0].texture;
       f.uInto.value.set(1 / screen.x, 1 / screen.y);
       f.uTime.value = performance.now() / 1000;
-      f.uBloomGain.value = 0.035; f.uFilm.value = u.film; f.uGrain.value = u.grain;
+      f.uBloomGain.value = now.halo ? 0.035 : 0.042; f.uFilm.value = u.film; f.uGrain.value = u.grain;
       step(film, null);
     }
     const screen = new THREE.Vector2();
@@ -876,9 +984,10 @@ void main() {
     return {
       maxTexture: renderer.capabilities.maxTextureSize,
       load, render, setTiles, meteors,
-      // 1 = full size, down to 0.5 on slow machines; setting it stops the automatic choice
-      get quality() { return quality; },
-      set quality(q) { quality = q; autoQuality = false; },
+      // how richly it is drawn now, 0 (lightest) to 6; setting it stops the automatic choice
+      get fps() { return Math.round(1000 / pace); },
+      get quality() { return gear[mode].level; },
+      set quality(q) { gear.plain.level = gear.impact.level = q; auto = false; },
       // high-resolution tiles: map width (0 = off), tiles in view and how many of them have loaded
       get tileInfo() {
         if (!tiles) return { width: 0, wanted: 0, ready: 0 };
