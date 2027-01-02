@@ -438,7 +438,7 @@
     const ti = skyLive() ? sky.tileInfo : null;
     if (ti && ti.wanted) stars += ` + ${kLabel(ti.width)} tiles` + (ti.ready < ti.wanted ? ` ${ti.ready}/${ti.wanted}…` : '');
     const moonTxt = kLabel(moonMap.w) + (moonMap.loading ? ` → ${kLabel(moonMap.loading)}…` : '');
-    hudRes.textContent = `${fovLabel(true)} · star map ${stars} · Moon ${moonTxt}`;
+    hudRes.textContent = `${fovLabel(true)} · star map ${stars} · Moon ${moonTxt}` + (skyLive() ? ` · detail ${sky.quality}/6, ${sky.fps} fps` : '');
   }
 
   function updateCam() {
@@ -867,6 +867,7 @@
     c.clearRect(0, 0, fg.width, fg.height);
     if (!S.landscape) return;
     c.setTransform(DPR, 0, 0, DPR, 0, 0);
+    if (skyLive()) { fillLayer(c, scenery.dry ? Land.terrDry : Land.terr, '#000'); return; }   // only its outline is needed
     const col = skyColors();
     const haze = mix(col.hor, col.dome, 0.4);
     fillLayer(c, scenery.dry ? Land.mesa : far, rgb(mix(haze, col.ground, 0.6)));
@@ -1941,7 +1942,7 @@
       renderSky();
       ctx.clearRect(0, 0, canvas.width, canvas.height);
     }
-    ctx.drawImage(bg, 0, 0);
+    if (!real || (S.comet && !replay)) ctx.drawImage(bg, 0, 0);
     ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
     if (!real) {
       ctx.globalCompositeOperation = 'lighter';
@@ -1968,7 +1969,7 @@
     // so here its outline is only cut away.
     ctx.globalCompositeOperation = real ? 'destination-out' : 'source-over';
     ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.drawImage(fg, 0, 0);
+    if (!real || !replay || moonVec[2] > -0.02) ctx.drawImage(fg, 0, 0);
     ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
     ctx.globalCompositeOperation = 'source-over';
 
@@ -1988,7 +1989,7 @@
     drawGuide();
     }
 
-    if (now - lastHud > 250) { updateHud(); refreshClockUi(); lastHud = now; }
+    if (now - lastHud > 250) { updateHud(); refreshClockUi(); updateResInfo(); lastHud = now; }
   }
 
   // ------------------------------------------------------------------ UI

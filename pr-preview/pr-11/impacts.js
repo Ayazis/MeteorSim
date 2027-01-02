@@ -241,6 +241,11 @@
       tails.set([...unit(q), 0.0005 + 0.0011 * h2], i * 4);
     }
     const fallout = (e.ejecta || 0) * ramp(4, 11, after);
+    // one cone round everything that burns, so the rest of the picture can skip it
+    const lit = [st.headDir, st.tailDir];
+    for (let i = 0; i < 16; i++) if (bits[i * 4 + 3] > 0) lit.push([...bits.subarray(i * 4, i * 4 + 3)], [...tails.subarray(i * 4, i * 4 + 3)]);
+    const aim = unit(lit.reduce((a, v) => a.map((x, i) => x + v[i]), [0, 0, 0]));
+    st.focus = [...aim, lum > 0 || lit.length > 2 ? Math.cos(Math.min(3, Math.acos(Math.min(...lit.map(v => v[0] * aim[0] + v[1] * aim[1] + v[2] * aim[2]), 1)) + 14 * big + 0.02)) : 2];
     Object.assign(st, { bits, bitTails: tails, rain: [fallout, t, 0, 0],
       rainDir: g ? unit([g.P[0] / k3(g.P) * 0.34, g.P[1] / k3(g.P) * 0.34, 1]) : [0, 0, 1], glow: [0.30, 0.055, 0.014].map(v => v * fallout * 0.6) });
     // The blast on the ground: it crosses the last 600 m in four seconds and then blows on past.

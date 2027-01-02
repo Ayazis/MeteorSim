@@ -85,12 +85,15 @@ uniform sampler2D uGroundTex, uTreeTex;
 uniform sampler2D uMirror;      // the finished sky at half size, for the lake to reflect
 uniform vec4 uScene;            // snow 0..1, dry 0..1, turn of the land (degrees), mist 0..1
 // For the famous impacts: what stands close by and the blast that crosses the land. All in metres.
+#if CLOSE_BY
 uniform vec4 uNear;             // x, y, heading, kind: 0 nothing, 1 car, 2 cabin, 3 mud house, 4 mammoths, 5 sauropod
 uniform vec4 uNearB;            // radius of dry ground under it, radius of the group, alarm lights, lamplight
 uniform vec3 uPaint;
 uniform vec4 uWood[6];          // trees: x, y, height, seed
 uniform vec4 uWave;             // direction it comes from, metres still to go (below 0: past), strength
 uniform vec2 uWaveB;            // 0..1 how far the forest has been flattened, highest altitude anything reaches (degrees)
+#endif
+uniform float uRipple;          // samples per reflection
 const float D = 57.2957795, D57 = 57.2957795;
 float gSunVis = 1.0, gFlashVis = 1.0;
 float gEye = 2.4;               // height of the eye; below the ground for the view mirrored in the lake
@@ -118,7 +121,9 @@ float ribs(vec2 p) {   // ridged noise: sharp crests, smooth gullies
   return v;
 }
 
+#if CLOSE_BY
 float lean(float id, float metres);   // below: how a tree gives to the blast
+#endif
 
 // One tree: how much of the pixel it covers. dx in half widths, v its height 0..1.
 // shade: x how open to the sky this bit is, y which way it faces (-1 left .. 1 right).
@@ -155,20 +160,26 @@ float tree(vec4 t, float dx, float v, float px, float id, out vec2 shade) {
 vec4 scenery(float x, float a) {
   vec4 g = ridge(x), acc = vec4(0.0);
   float snow = uScene.x, dry = uScene.y;
+  if (a > max(max(g.x + 0.12, g.y + 0.16), dry > 0.5 ? 0.0 : g.z + 3.8)) return acc;   // above it all
   vec3 up = vec3(0.0, 0.0, 1.0);
   if (dry < 0.5 && a < g.z + 3.8) {
     for (int row = 2; row >= 0; row--) {
+      if (a - g.z > (row == 2 ? 3.8 : row == 1 ? 2.35 : 1.8)) continue;   // no tree of this row is that tall
       float haze = row == 2 ? 0.05 : row == 1 ? 0.13 : 0.24;
       float cell = floor(fract(x / 360.0) * 1440.0);
       for (int j = -3; j <= 3; j++) {
         int c = int(mod(cell + float(j), 1440.0));
         vec4 t = texelFetch(uTreeTex, ivec2(c, row), 0);
         if (t.y <= 0.0) continue;
+#if CLOSE_BY
         float who = fract(float(c) * 0.618 + float(row) * 0.37);
         t.y *= 1.0 - uWaveB.x * (0.55 + 0.4 * who) * smoothstep(who * 0.6, who * 0.6 + 0.4, uWaveB.x);
+#endif
         float at = (float(c) + t.x) * 0.25;
         float off = mod(x - at + 540.0, 360.0) - 180.0;
+#if CLOSE_BY
         if (uWave.w > 0.0) off += (a - g.z) * (lean(float(c), 400.0) * (0.35 * sin(uTime * 11.0 + who * 40.0) + 0.6 * dot(-uWave.xy, gSide.xy)) + uWaveB.x * (who - 0.5) * 2.2);
+#endif
         if (abs(off) > t.z * 1.35) continue;
         vec2 sh;
         float id = float(c) + 1440.0 * float(row);
@@ -231,6 +242,9 @@ vec4 scenery(float x, float a) {
 }
 
 
+float melt(float a, float b, float k) { float h = max(k - abs(a - b), 0.0) / k; return min(a, b) - h * h * k * 0.25; }
+vec4 over(vec4 front, vec4 back) { return front + back * (1.0 - front.a); }
+#if CLOSE_BY
 // ---- things close by, for scale: a car, a cabin, animals. Metres, x y on the ground, z up from it.
 float box(vec3 p, vec3 b, float r) { vec3 q = abs(p) - b + r; return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0) - r; }
 float limb(vec3 p, vec3 a, vec3 b, float ra, float rb) {
@@ -238,7 +252,6 @@ float limb(vec3 p, vec3 a, vec3 b, float ra, float rb) {
   return length(pa - ba * h) - mix(ra, rb, h);
 }
 float egg(vec3 p, vec3 r) { float k = length(p / r); return k * (k - 1.0) / max(length(p / (r * r)), 1e-4); }
-float melt(float a, float b, float k) { float h = max(k - abs(a - b), 0.0) / k; return min(a, b) - h * h * k * 0.25; }
 vec2 nearer(vec2 a, vec2 b) { return a.x < b.x ? a : b; }
 
 vec2 car(vec3 p) {   // 1 paint, 2 glass, 3 tyre, 4 trim, 5 lamp, 6 tail lamp
@@ -389,7 +402,6 @@ float lightAt(vec3 p, vec3 L, float foot) {
   }
   return vis;
 }
-vec4 over(vec4 front, vec4 back) { return front + back * (1.0 - front.a); }
 
 // The things and trees close by: colour and cover; far: how many metres away.
 vec4 closeBy(vec3 d, float a, out float away) {
@@ -469,21 +481,26 @@ vec4 closeBy(vec3 d, float a, out float away) {
   }
   return acc;
 }
+#endif
 
 // The sky mirrored in the lake: the picture itself where the lens shows it, the computed sky elsewhere.
 vec3 mirrored(vec3 d) {
-  vec3 plain = atmosphere(d);
   vec2 uv = toScreen(d);
   vec2 m = min(uv, 1.0 - uv);
   float w = smoothstep(0.0, 0.06, min(m.x, m.y));
-  return w > 0.0 ? mix(plain, min(textureLod(uMirror, uv, 0.0).rgb, vec3(24.0)), w) : plain;
+  vec3 shown = w > 0.0 ? min(textureLod(uMirror, uv, 0.0).rgb, vec3(24.0)) : vec3(0.0);
+  return w < 1.0 ? mix(atmosphere(d), shown, w) : shown;
 }
 
 void main() {
   float outside;
   vec3 d = sightLine((gl_FragCoord.xy - 0.5 * uRes) / uFocal, outside);
   float a = asin(clamp(d.z, -1.0, 1.0)) * D;
+#if CLOSE_BY
   if (a > max(14.0, uWaveB.y)) discard;
+#else
+  if (a > 9.5) discard;
+#endif
   float az = atan(d.x, d.y), x = landAzimuth(az);
   float snow = uScene.x, dry = uScene.y;
   gH = vec3(sin(az), cos(az), 0.0); gSide = vec3(cos(az), -sin(az), 0.0);
@@ -493,6 +510,7 @@ void main() {
   gAmb = mix(vec3(dot(amb, vec3(0.3, 0.5, 0.2))), amb, 0.7) * 1.25 + vec3(0.0020, 0.0026, 0.0038);
   gFog = atmosphere(normalize(gH + vec3(0.0, 0.0, 0.022)));
 
+#if CLOSE_BY
   // The blast front: a wall of dust, snow or spray racing in, seen from the side it comes from.
   vec4 wall = vec4(0.0); float wallAt = 1e5;
   float facing = dot(gH.xy, uWave.xy);
@@ -523,12 +541,17 @@ void main() {
   }
   float away;
   vec4 close = closeBy(d, a, away);
+#endif
 
   vec4 s = a > -0.1 && a < 14.0 ? scenery(x, a) : vec4(0.0);
   if (a > 0.0) {
+#if CLOSE_BY
     vec4 o = over(wall, s);
     o = away < wallAt ? over(close, o) : over(wall, over(close, s));
     o = over(veil, o);
+#else
+    vec4 o = s;
+#endif
     if (o.a <= 0.0) discard;
     outColor = o; return;
   }
@@ -540,6 +563,8 @@ void main() {
   vec2 lakeward = vec2(sin(2.1), cos(2.1));
   float shore = dot(p, lakeward) - 8.5 - 3.5 * n2(p * 0.16 + 3.0) - 0.8 * n2(p * 0.9);
   vec3 ground = vec3(gH.xy * r, 0.0);                           // the same point, turned to the compass
+  float under = 1.0;
+#if CLOSE_BY
   float spit = 1e4;                                             // what stands close by stands on a spit of land
   if (uNear.w > 0.5) spit = length(ground.xy - uNear.xy) - uNearB.x - 4.0 * n2(p * 0.13);
   for (int i = 0; i < 6; i++) if (uWood[i].z > 0.0) spit = melt(spit, length(ground.xy - uWood[i].xy) - 7.5 - 4.0 * n2(p * 0.17 + 5.0), 26.0);
@@ -548,7 +573,8 @@ void main() {
     if (uSunDir.z > 0.0) gSunVis = lightAt(ground, uSunDir, foot);
     if (dot(uFlashCol, vec3(1.0)) > 0.02) gFlashVis = lightAt(ground, uFlashDir, foot);
   }
-  float under = uNear.w > 0.5 && length(ground.xy - uNear.xy) < groupSize() ? clamp(0.25 + 0.75 * thing(ground + vec3(0.0, 0.0, 0.25)).x / 0.9, 0.3, 1.0) : 1.0;
+  under = uNear.w > 0.5 && length(ground.xy - uNear.xy) < groupSize() ? clamp(0.25 + 0.75 * thing(ground + vec3(0.0, 0.0, 0.25)).x / 0.9, 0.3, 1.0) : 1.0;
+#endif
   float bank = -0.42 - 0.16 * n2(vec2(x * 1.7, 4.0)) - 0.05 * n2(vec2(x * 12.0, 1.0));   // the far shore, degrees
   float water = dry > 0.5 ? 0.0 : smoothstep(-0.12, 0.12, shore) * (1.0 - smoothstep(bank - 0.02, bank + 0.02, a));
 
@@ -582,7 +608,11 @@ void main() {
     float t = uTime * 0.35;
     vec2 q = p * 0.9;
     float w1 = n2(q + t) - n2(q + vec2(0.35, 0.1) + t), w2 = n2(q * 2.7 - t * 1.6) - n2(q * 2.7 + vec2(0.35, 0.1) - t * 1.6);
+#if CLOSE_BY
     float blown = uWave.w * smoothstep(0.0, 30.0, dot(ground.xy, uWave.xy) - uWave.z) * exp(min(uWave.z, 0.0) / 150.0 / 2.5);
+#else
+    const float blown = 0.0;
+#endif
     float breeze = 2.5 * blown + 0.35 + 1.1 * smoothstep(0.4, 0.75, n2(p * 0.014 + uTime * 0.01));   // patches of ruffled water
     vec3 n = normalize(vec3((w1 + 0.6 * w2) * 0.030 * calm * breeze, (w1 - 0.7 * w2) * 0.030 * calm * breeze, 1.0));
     vec3 rd = reflect(d, n);
@@ -590,11 +620,12 @@ void main() {
     rd = normalize(rd);
     float spread = 0.006 * breeze * (1.0 - 0.7 * calm) + 0.0012;   // waves too small to see blur it up and down
     vec3 ref = vec3(0.0);
-    for (int i = 0; i < 3; i++) {
-      vec3 e = normalize(rd + vec3(0.0, 0.0, spread * (float(i) - 0.4)));
+    int waves = int(uRipple);
+    for (int i = 0; i < waves; i++) {
+      vec3 e = normalize(rd + vec3(0.0, 0.0, spread * ((float(i) + 0.5) / uRipple * 3.0 - 0.9)));
       ref += mirrored(vec3(e.xy, max(e.z, 0.0005)));
     }
-    ref /= 3.0;
+    ref /= uRipple;
     float ra = asin(clamp(rd.z, -1.0, 1.0)) * D;
     if (ra < 13.0) {
       float px = gPx; gPx = px + spread * D * 0.7;
@@ -602,17 +633,21 @@ void main() {
       gPx = px;
       ref = mix(ref, up.a > 0.0 ? up.rgb / max(up.a, 0.001) : vec3(0.0), up.a);
     }
+#if CLOSE_BY
     if (snow < 0.5 && (uWood[0].z > 0.0 || uNear.w > 0.5)) {
       float far2, sv = gSunVis, fv = gFlashVis; gEye = -2.4;
       vec4 mine = closeBy(rd, ra, far2);
       gEye = 2.4; gSunVis = sv; gFlashVis = fv;
       if (far2 > r) ref = mine.rgb + ref * (1.0 - mine.a);
     }
+#endif
     float fres = 0.02 + 0.98 * pow(1.0 - clamp(dot(-d, n), 0.0, 1.0), 5.0);
     vec3 deep = (gAmb * 0.7 + gSun * 0.12 * max(uSunDir.z, 0.0) + uFlashCol * 0.02) * vec3(0.012, 0.030, 0.034);
     vec3 lake = mix(deep, ref, fres);
+#if CLOSE_BY
     float foam = blown * smoothstep(0.52, 0.78, n2(p * vec2(0.5, 0.5) + uTime) * 0.6 + n2(p * 1.9 - uTime * 2.0) * 0.4);
     lake = mix(lake, lit(vec3(0.55), vec3(0.0, 0.0, 1.0), 1.0), foam * 0.7);
+#endif
     // frozen and snowed over in winter
     float g1 = 1.0 - smoothstep(0.3, 2.0, foot * 0.9), g2 = 1.0 - smoothstep(0.3, 2.0, foot * 4.0);
     vec2 wind = mat2(0.8, 0.6, -0.6, 0.8) * p * vec2(0.35, 1.0);   // ridges the wind has cut
@@ -627,10 +662,13 @@ void main() {
   gSunVis = gFlashVis = 1.0;
   if (s.a > 0.0) col = mix(col, s.rgb / max(s.a, 0.001), s.a * smoothstep(-0.1, 0.0, a));
   vec4 o = vec4(col, 1.0);
+#if CLOSE_BY
   if (r > wallAt) o = over(wall, o);
   o = over(close, o);
   if (away > wallAt) o = over(wall, o);
-  outColor = over(veil, o);
+  o = over(veil, o);
+#endif
+  outColor = o;
 }`;
 
   window.Land = { TN, far, mid, near, terr, mesa, flat, terrDry, trees, CELLS, ROWS, ground, GW, FRAGMENT };
