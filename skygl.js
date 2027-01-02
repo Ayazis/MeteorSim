@@ -10,6 +10,33 @@
 (() => {
   'use strict';
 
+  const SIGHT_LINE = `
+// Screen offset (in focal lengths) -> sight line, for the "general fisheye" r = tan(k*theta)/k:
+// k = 1 is the ordinary rectilinear view, 0.5 stereographic, 0 equidistant. Beyond 180 degrees from
+// the centre there is no sky: outside > 0 there. Mirrors project() / unproject() in sim.js.
+vec3 sightLine(vec2 s, out float outside) {
+  outside = -1.0;
+  if (uCurve > 0.9999) return normalize(uF + uR * s.x + uU * s.y);
+  float r = length(s);
+  float theta = uCurve > 0.0001 ? atan(uCurve * r) / uCurve : r;
+  outside = theta - 3.14159265;
+  theta = min(theta, 3.14159);
+  return normalize(uF * cos(theta) + (uR * s.x + uU * s.y) * (sin(theta) / max(r, 1e-6)));
+}
+// The way back: where direction d lands on the screen, 0..1 across; far outside if the lens can't show it.
+vec2 toScreen(vec3 d) {
+  float c = dot(d, uF);
+  vec2 q = vec2(dot(d, uR), dot(d, uU));
+  if (uCurve > 0.9999) { if (c < 0.05) return vec2(9.0); q /= c; }
+  else {
+    float th = atan(length(q), c);
+    if (uCurve * th > 1.5) return vec2(9.0);
+    q *= (uCurve > 0.0001 ? tan(uCurve * th) / uCurve : th) / max(length(q), 1e-6);
+  }
+  return q * uFocal / uRes + 0.5;
+}
+`;
+
   const VS = `
 in vec3 position;
 void main() { gl_Position = vec4(position, 1.0); }`;
@@ -18,10 +45,10 @@ void main() { gl_Position = vec4(position, 1.0); }`;
 precision highp float;
 uniform vec3 uF, uR, uU;
 uniform vec2 uRes, uPassSize;
-uniform float uFocal, uAuroraTime, uLat, uActivity;
+uniform float uCurve, uFocal, uAuroraTime, uLat, uActivity;
 uniform float uFoldDepth, uRayContrast, uCurtainHeight, uUpperRed, uPinkFringe, uPinkGlow, uPurpleGlow, uTealTint, uGreenHeight, uRedHeight, uPinkHeight, uPurpleHeight, uFringeHeight;
 out vec4 outColor;
-
+${SIGHT_LINE}
 float noise1(float x) {
   float i = floor(x), f = fract(x);
   vec2 seed = fract(vec2(i, i + 1.0) * 0.1031);
@@ -31,7 +58,8 @@ float noise1(float x) {
 
 void main() {
   vec2 pixel = (gl_FragCoord.xy / uPassSize - 0.5) * uRes;
-  vec3 ray = normalize(uF + uR * pixel.x / uFocal + uU * pixel.y / uFocal);
+  float outside;
+  vec3 ray = sightLine(pixel / uFocal, outside);
   ray.y *= uLat < 0.0 ? -1.0 : 1.0;
   float az = atan(ray.x, ray.y);
   float elevation = asin(clamp(ray.z, -1.0, 1.0));
@@ -76,26 +104,22 @@ void main() {
   outColor = vec4(sqrt(clamp(light, 0.0, 1.0)), 1.0);
 }`;
 
-  const FS = `
+  // Shared by everything drawn with the sky's light: the lens, the noise, the air.
+  const SKY_LIB = `
 precision highp float;
-uniform sampler2D uSky;
-uniform sampler2D uTiles;      // atlas of high-resolution tiles (slots of uTileAtlas.y px, each with a 1 px border)
-uniform sampler2D uTileMap0;   // per map tile of each level: 0 = not loaded, else 1 + atlas slot
-uniform sampler2D uTileMap1;
-uniform vec4 uTileGrid0;       // level 0 (e.g. 32K): cols, rows, map width in px, 0 = off
-uniform vec4 uTileGrid1;       // level 1 (e.g. 64K), finer
-uniform vec4 uTileAtlas;       // slots across, slots down, slot size, tile size (px)
-uniform sampler2D uAurora;
-uniform float uAuroraVisibility;
 uniform vec2 uRes;
 uniform vec3 uF, uR, uU;
-uniform float uFocal, uLat, uLst, uTime;
-uniform float uExposure, uThresh, uStarBoost, uPollution, uHasTex, uDomeAz;
+uniform float uCurve, uFocal, uLat, uLst, uTime;
+uniform float uLand;      // 1 = standing on the ground; 0 = no landscape: the bare celestial sphere, no horizon
+uniform float uPollution, uDomeAz;
 uniform vec3 uZen, uHor, uDome, uGround;
 uniform vec3 uSunDir, uSunCol, uMoonDir, uMoonCol, uEclPole;
 uniform float uNatural;   // glow around the Sun (twilight, day) and the Moon
+uniform vec3 uFlashDir, uFlashCol;   // the brightest passing light: a fireball or an impact
+uniform float uPall;                 // 0..1: dust and soot high up, shutting out the sky
+uniform sampler2D uNoise;            // 256 x 256 random values; green is red one layer of 3D noise further on
 out vec4 outColor;
-
+${SIGHT_LINE}
 const float PI = 3.14159265359;
 
 float hash(vec2 p) {
@@ -107,10 +131,134 @@ float airmass(float alt) {
   float a = max(alt, -0.0087);
   return 1.0 / (sin(a) + 0.50572 * pow(degrees(a) + 6.07995, -1.6364));
 }
-vec3 toSrgb(vec3 c) {
-  c = clamp(c, 0.0, 1.0);
-  return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
+float n2(vec2 x) {
+  vec2 p = floor(x), f = fract(x);
+  f = f * f * (3.0 - 2.0 * f);
+  return textureLod(uNoise, (p + f + 0.5) / 256.0, 0.0).g;
 }
+float n3(vec3 x) {
+  vec3 p = floor(x), f = fract(x);
+  f = f * f * (3.0 - 2.0 * f);
+  vec2 rg = textureLod(uNoise, (p.xy + vec2(37.0, 239.0) * p.z + f.xy + 0.5) / 256.0, 0.0).yx;
+  return mix(rg.x, rg.y, f.z);
+}
+// Direct sunlight at the ground: reddened when low, gone below the horizon.
+vec3 sunLight() {
+  float h = asin(clamp(uSunDir.z, -1.0, 1.0));
+  return exp(-vec3(0.30, 0.62, 1.30) * 0.085 * min(airmass(h), 38.0)) * 1.8 * smoothstep(-0.018, 0.09, h);
+}
+
+// The light of the air itself in direction d, everything but the stars and what drifts in it.
+vec3 air(vec3 d) {
+  // Without the landscape there is no horizon to haze over: every direction is seen as if high up.
+  float alt = uLand > 0.5 ? asin(clamp(d.z, -1.0, 1.0)) : 1.2;
+  float az = atan(d.x, d.y);
+  float altd = degrees(alt);
+  // The sky itself. Brightness grows with the column of air looked through, so blend by
+  // optical path (airmass) rather than by angle: a smooth gradient that brightens fast near the horizon.
+  float altc = max(alt, 0.0);
+  float amv = airmass(altc);
+  float path = clamp((amv - 1.0) / 11.0, 0.0, 1.0);
+  vec3 sky = mix(uZen, uHor, smoothstep(0.0, 1.0, pow(path, 0.7)));
+  float dark = (1.0 - uPollution) * uNatural;
+  float ext = exp(-0.25 * (amv - 1.0) * 0.92);   // extinction of the high glows on their way down
+  // Airglow: oxygen at ~95 km glows green, at ~250 km red. Seen edge-on the layers brighten toward the
+  // horizon (van Rhijn) into a band ~10 degrees up, crossed by slow gravity-wave ripples.
+  {
+    float rip = 0.7 + 0.3 * sin(az * 9.0 + altd * 0.35 + uTime * 0.02) * sin(az * 4.0 - altd * 0.2 - uTime * 0.013);
+    float band = exp(-pow((altd - 10.0) / 8.0, 2.0)) * rip + 0.25 * exp(-altd / 30.0);
+    float redBand = exp(-pow((altd - 6.0) / 7.0, 2.0)) * (0.8 + 0.2 * sin(az * 3.0 + 1.7));
+    sky += (vec3(0.0016, 0.0065, 0.0026) * band + vec3(0.0040, 0.0008, 0.0005) * redBand) * dark * ext * uLand;
+  }
+  // Zodiacal light: sunlight scattered by interplanetary dust in the plane of the planets. A tilted
+  // cone along the ecliptic rising from where the Sun has set, fading with distance from the Sun,
+  // with the faint gegenschein opposite it.
+  if (dark > 0.001) {
+    float beta = asin(clamp(dot(d, uEclPole), -1.0, 1.0));
+    vec3 dp = normalize(d - uEclPole * dot(d, uEclPole) + 1e-6);
+    vec3 sp = normalize(uSunDir - uEclPole * dot(uSunDir, uEclPole) + 1e-6);
+    float el = acos(clamp(dot(dp, sp), -1.0, 1.0));          // ecliptic longitude from the Sun
+    float w = 0.10 + 0.22 * el / PI;                          // the cone widens away from the Sun
+    float cone = exp(-abs(beta) / w) * pow(0.35 / (el + 0.12), 1.6);
+    float gegen = exp(-pow((PI - el) / 0.16, 2.0) - pow(beta / 0.12, 2.0)) * 0.09;
+    float band = exp(-abs(beta) / 0.2) * 0.05;               // the faint zodiacal band joining them
+    sky += vec3(0.030, 0.027, 0.021) * (cone + gegen + band) * dark * ext * step(0.0, alt);
+  }
+  // A town's light dome in one direction, plus general glow all round.
+  float toward = 0.5 + 0.5 * cos(az - uDomeAz);
+  sky += uLand * uDome * uPollution * exp(-max(altd, 0.0) / 13.0) * (0.3 + 0.7 * toward * toward);
+
+  // Sunlight scattered in the air. Rayleigh (blue, broad, symmetric) plus Mie from aerosols
+  // (white, strongly forward: the aureole). The light reaching each patch of sky has crossed a
+  // column set by the Sun's altitude, so it reddens as the Sun sinks; light from near the
+  // horizon has also crossed a long view path, which bleaches it toward white haze.
+  const vec3 betaR = vec3(0.30, 0.62, 1.30);          // relative Rayleigh optical depth, ~1/lambda^4
+  float cs = dot(d, uSunDir);
+  float sunAlt = asin(clamp(uSunDir.z, -1.0, 1.0));
+  float amSun = airmass(sunAlt);
+  vec3 sunTrans = exp(-betaR * 0.11 * min(amSun, 40.0));
+  vec3 viewTrans = exp(-betaR * 0.11 * min(amv, 40.0));
+  float phR = 0.75 * (1.0 + cs * cs);
+  float g = 0.76, g2 = g * g;
+  float phM = (1.0 - g2) / pow(1.0 + g2 - 2.0 * g * cs, 1.5) * 0.08;
+  // Rayleigh: deep blue overhead, saturating toward the horizon. It is lit from high in the
+  // atmosphere, so it keeps the Sun's own colour; the aureole and horizon glow are reddened.
+  vec3 rayleigh = phR * (1.0 - viewTrans) / (1.0 - exp(-betaR.b * 0.11)) * vec3(0.30, 0.45, 0.80) * 0.12;
+  float aureole = phM * (0.25 + 0.75 * path);
+  float low = uLand * exp(-altd / 9.0);
+  vec3 tint = uSunCol * mix(vec3(1.0), sunTrans / max(max(sunTrans.r, sunTrans.g), 1e-3), 0.65);
+  sky += uSunCol * rayleigh * smoothstep(-0.10, 0.0, sunAlt);
+  sky += tint * (0.9 * exp((cs - 1.0) * 25.0) + aureole * 0.45 + 0.3 * pow(max(cs, 0.0), 5.0)
+               + low * (0.2 + 0.8 * pow(0.5 + 0.5 * cs, 3.0)));
+
+  // Twilight on the far side: Earth's shadow rises as a blue-grey band above the antisolar
+  // horizon, topped by the pink Belt of Venus.
+  float tw = smoothstep(-0.12, -0.01, sunAlt) * (1.0 - smoothstep(0.02, 0.10, sunAlt));
+  if (tw > 0.0 && uLand > 0.5) {
+    float anti = pow(max(-cs, 0.0), 2.0);
+    float shadowTop = clamp(-sunAlt, 0.0, 0.2) * 57.3 + 1.5;   // degrees
+    float belt = exp(-pow((altd - shadowTop - 3.5) / 3.5, 2.0));
+    float shade = 1.0 - smoothstep(shadowTop - 1.0, shadowTop + 1.0, altd);
+    float lum = max(max(uSunCol.r, uSunCol.g), uSunCol.b);
+    sky += vec3(0.85, 0.42, 0.48) * lum * 0.9 * belt * anti * tw;
+    sky = mix(sky, sky * vec3(0.55, 0.62, 0.82), shade * anti * tw * 0.6);
+  }
+
+  // Moonlight: a halo round the Moon, with the same aerosol aureole.
+  float cm = dot(d, uMoonDir);
+  float phMm = (1.0 - g2) / pow(1.0 + g2 - 2.0 * g * cm, 1.5) * 0.02;
+  sky += uMoonCol * (2.5 * exp((cm - 1.0) * 60.0) + 0.6 * pow(max(cm, 0.0), 6.0) + phMm * (0.3 + 0.7 * path));
+
+  // A fireball lights the air: blue-white all over, a bright haze close round it.
+  float cf = dot(d, uFlashDir);
+  sky += uFlashCol * (vec3(0.010, 0.013, 0.020) * (1.0 + cf * cf) * (0.6 + 1.6 * path)
+       + 0.022 * exp((cf - 1.0) * 14.0) + 0.05 * exp((cf - 1.0) * 260.0));
+  // Dust: the light goes out of the sky, what is left turns brown.
+  sky *= mix(vec3(1.0), vec3(0.20, 0.13, 0.09), uPall);
+  // Extinction of whatever lies behind the haze near the horizon: a little dimmer and warmer.
+  sky *= mix(vec3(1.0), vec3(1.0, 0.93, 0.82), (1.0 - smoothstep(0.0, 6.0, altd)) * 0.5);
+  return sky;
+}
+// The same from a small map of the whole sky, drawn once per frame: it is smooth, so nothing is lost,
+// and looking it up costs a fraction. Across: azimuth; up: altitude, finest at the horizon.
+uniform sampler2D uAir;
+vec3 atmosphere(vec3 d) {
+  float h = asin(clamp(d.z, -1.0, 1.0)) / 1.5707963;
+  return textureLod(uAir, vec2(atan(d.x, d.y) / 6.2831853, 0.5 + 0.5 * sign(h) * sqrt(abs(h))), 0.0).rgb;
+}
+`;
+
+  const FS = `${SKY_LIB}
+uniform sampler2D uSky;
+uniform sampler2D uTiles;      // atlas of high-resolution tiles (slots of uTileAtlas.y px, each with a 1 px border)
+uniform sampler2D uTileMap0;   // per map tile of each level: 0 = not loaded, else 1 + atlas slot
+uniform sampler2D uTileMap1;
+uniform vec4 uTileGrid0;       // level 0 (e.g. 32K): cols, rows, map width in px, 0 = off
+uniform vec4 uTileGrid1;       // level 1 (e.g. 64K), finer
+uniform vec4 uTileAtlas;       // slots across, slots down, slot size, tile size (px)
+uniform sampler2D uAurora;
+uniform float uAuroraVisibility;
+uniform float uExposure, uThresh, uStarBoost, uHasTex, uCirrus;
 
 // One tile level: its colour at uv (rgb) and how much it should count (a). The tiles have no
 // mipmaps, so they fade in only once one tile pixel covers about a screen pixel or more.
@@ -128,14 +276,14 @@ vec4 tileLevel(sampler2D map, vec4 grid, vec2 uv, float span) {
 }
 
 void main() {
-  vec2 s = (gl_FragCoord.xy - 0.5 * uRes) / uFocal;
-  vec3 d = normalize(uF + uR * s.x + uU * s.y);   // x east, y north, z up
-  float alt = asin(clamp(d.z, -1.0, 1.0));
-  float az = atan(d.x, d.y);
+  float outside;
+  vec3 d = sightLine((gl_FragCoord.xy - 0.5 * uRes) / uFocal, outside);   // x east, y north, z up
+  float alt = uLand > 0.5 ? asin(clamp(d.z, -1.0, 1.0)) : 1.2;
   float altd = degrees(alt);
 
+  if (uLand > 0.5 && altd < -0.7) { outColor = vec4(uGround, 1.0); return; }   // the land covers this
   vec3 star = vec3(0.0);
-  if (uHasTex > 0.5) {
+  if (uHasTex > 0.5 && uThresh < 1.5) {   // by day not one star gets through
     // horizon -> equator
     float sl = sin(uLat), cl = cos(uLat);
     float dec = asin(clamp(sl * d.z + cl * d.y, -1.0, 1.0));
@@ -167,13 +315,16 @@ void main() {
 
     // Scintillation: every star flickers on its own, more so low in the sky.
     float am = airmass(alt);
+    float tw = 1.0; vec3 chroma = vec3(1.0);
+    if (max(pts.r, max(pts.g, pts.b)) > 0.004) {              // only where there is a star to twinkle
     vec2 cell = floor(uv * vec2(2048.0, 1024.0));
     float low = clamp((am - 1.0) / 5.0, 0.0, 1.0);
     float amp = 0.1 + 0.45 * low;
     float fq = 6.0 + 9.0 * hash(cell + 7.3), ph = 6.2831 * hash(cell);
-    float tw = 1.0 + amp * 0.6 * (sin(uTime * fq + ph) + 0.6 * sin(uTime * fq * 1.73 + ph * 2.0));
+    tw = 1.0 + amp * 0.6 * (sin(uTime * fq + ph) + 0.6 * sin(uTime * fq * 1.73 + ph * 2.0));
     // Low down, each colour scintillates on its own, so bright stars flash red, green and blue.
-    vec3 chroma = 1.0 + low * 0.5 * vec3(sin(uTime * fq * 2.1 + ph * 3.0), sin(uTime * fq * 2.6 + ph * 5.0), sin(uTime * fq * 3.1 + ph * 7.0));
+    chroma = 1.0 + low * 0.5 * vec3(sin(uTime * fq * 2.1 + ph * 3.0), sin(uTime * fq * 2.6 + ph * 5.0), sin(uTime * fq * 3.1 + ph * 7.0));
+    }
     star = base + pts * uStarBoost * tw * chroma;
 
     // Light pollution: the faint end sinks into the bright sky.
@@ -189,96 +340,108 @@ void main() {
     star *= uExposure;
   }
 
-  // The sky itself. Brightness grows with the column of air looked through, so blend by
-  // optical path (airmass) rather than by angle: a smooth gradient that brightens fast near the horizon.
-  float altc = max(alt, 0.0);
-  float amv = airmass(altc);
-  float path = clamp((amv - 1.0) / 11.0, 0.0, 1.0);
-  vec3 sky = mix(uZen, uHor, smoothstep(0.0, 1.0, pow(path, 0.7)));
-  float dark = (1.0 - uPollution) * uNatural;
-  float ext = exp(-0.25 * (amv - 1.0) * 0.92);   // extinction of the high glows on their way down
-  // Airglow: oxygen at ~95 km glows green, at ~250 km red. Seen edge-on the layers brighten toward the
-  // horizon (van Rhijn) into a band ~10 degrees up, crossed by slow gravity-wave ripples.
-  {
-    float rip = 0.7 + 0.3 * sin(az * 9.0 + altd * 0.35 + uTime * 0.02) * sin(az * 4.0 - altd * 0.2 - uTime * 0.013);
-    float band = exp(-pow((altd - 10.0) / 8.0, 2.0)) * rip + 0.25 * exp(-altd / 30.0);
-    float redBand = exp(-pow((altd - 6.0) / 7.0, 2.0)) * (0.8 + 0.2 * sin(az * 3.0 + 1.7));
-    sky += (vec3(0.0016, 0.0065, 0.0026) * band + vec3(0.0040, 0.0008, 0.0005) * redBand) * dark * ext;
-  }
-  // Zodiacal light: sunlight scattered by interplanetary dust in the plane of the planets. A tilted
-  // cone along the ecliptic rising from where the Sun has set, fading with distance from the Sun,
-  // with the faint gegenschein opposite it.
-  if (dark > 0.001) {
-    float beta = asin(clamp(dot(d, uEclPole), -1.0, 1.0));
-    vec3 dp = normalize(d - uEclPole * dot(d, uEclPole) + 1e-6);
-    vec3 sp = normalize(uSunDir - uEclPole * dot(uSunDir, uEclPole) + 1e-6);
-    float el = acos(clamp(dot(dp, sp), -1.0, 1.0));          // ecliptic longitude from the Sun
-    float w = 0.10 + 0.22 * el / PI;                          // the cone widens away from the Sun
-    float cone = exp(-abs(beta) / w) * pow(0.35 / (el + 0.12), 1.6);
-    float gegen = exp(-pow((PI - el) / 0.16, 2.0) - pow(beta / 0.12, 2.0)) * 0.09;
-    float band = exp(-abs(beta) / 0.2) * 0.05;               // the faint zodiacal band joining them
-    sky += vec3(0.030, 0.027, 0.021) * (cone + gegen + band) * dark * ext * step(0.0, alt);
-  }
-  // A town's light dome in one direction, plus general glow all round.
-  float toward = 0.5 + 0.5 * cos(az - uDomeAz);
-  sky += uDome * uPollution * exp(-max(altd, 0.0) / 13.0) * (0.3 + 0.7 * toward * toward);
+  vec3 sky = atmosphere(d);
 
-  // Sunlight scattered in the air. Rayleigh (blue, broad, symmetric) plus Mie from aerosols
-  // (white, strongly forward: the aureole). The light reaching each patch of sky has crossed a
-  // column set by the Sun's altitude, so it reddens as the Sun sinks; light from near the
-  // horizon has also crossed a long view path, which bleaches it toward white haze.
-  const vec3 betaR = vec3(0.30, 0.62, 1.30);          // relative Rayleigh optical depth, ~1/lambda^4
-  float cs = dot(d, uSunDir);
-  float sunAlt = asin(clamp(uSunDir.z, -1.0, 1.0));
-  float amSun = airmass(sunAlt);
-  vec3 sunTrans = exp(-betaR * 0.11 * min(amSun, 40.0));
-  vec3 viewTrans = exp(-betaR * 0.11 * min(amv, 40.0));
-  float phR = 0.75 * (1.0 + cs * cs);
-  float g = 0.76, g2 = g * g;
-  float phM = (1.0 - g2) / pow(1.0 + g2 - 2.0 * g * cs, 1.5) * 0.08;
-  // Rayleigh: deep blue overhead, saturating toward the horizon. It is lit from high in the
-  // atmosphere, so it keeps the Sun's own colour; the aureole and horizon glow are reddened.
-  vec3 rayleigh = phR * (1.0 - viewTrans) / (1.0 - exp(-betaR.b * 0.11)) * vec3(0.30, 0.45, 0.80) * 0.12;
-  float aureole = phM * (0.25 + 0.75 * path);
-  float low = exp(-altd / 9.0);
-  vec3 tint = uSunCol * mix(vec3(1.0), sunTrans / max(max(sunTrans.r, sunTrans.g), 1e-3), 0.65);
-  sky += uSunCol * rayleigh * smoothstep(-0.10, 0.0, sunAlt);
-  sky += tint * (0.9 * exp((cs - 1.0) * 25.0) + aureole * 0.45 + 0.3 * pow(max(cs, 0.0), 5.0)
-               + low * (0.2 + 0.8 * pow(0.5 + 0.5 * cs, 3.0)));
-
-  // Twilight on the far side: Earth's shadow rises as a blue-grey band above the antisolar
-  // horizon, topped by the pink Belt of Venus.
-  float tw = smoothstep(-0.12, -0.01, sunAlt) * (1.0 - smoothstep(0.02, 0.10, sunAlt));
-  if (tw > 0.0) {
-    float anti = pow(max(-cs, 0.0), 2.0);
-    float shadowTop = clamp(-sunAlt, 0.0, 0.2) * 57.3 + 1.5;   // degrees
-    float belt = exp(-pow((altd - shadowTop - 3.5) / 3.5, 2.0));
-    float shade = 1.0 - smoothstep(shadowTop - 1.0, shadowTop + 1.0, altd);
-    float lum = max(max(uSunCol.r, uSunCol.g), uSunCol.b);
-    sky += vec3(0.85, 0.42, 0.48) * lum * 0.9 * belt * anti * tw;
-    sky = mix(sky, sky * vec3(0.55, 0.62, 0.82), shade * anti * tw * 0.6);
-  }
-
-  // Moonlight: a halo round the Moon, with the same aerosol aureole.
-  float cm = dot(d, uMoonDir);
-  float phMm = (1.0 - g2) / pow(1.0 + g2 - 2.0 * g * cm, 1.5) * 0.02;
-  sky += uMoonCol * (2.5 * exp((cm - 1.0) * 60.0) + 0.6 * pow(max(cm, 0.0), 6.0) + phMm * (0.3 + 0.7 * path));
-
-  if (uAuroraVisibility > 0.0 && alt > 0.0) {
+  if (uAuroraVisibility > 0.0 && d.z > 0.0) {
     vec3 emission = texture(uAurora, gl_FragCoord.xy / uRes).rgb;
     emission *= emission * uAuroraVisibility;
     float luminance = dot(emission, vec3(0.2126, 0.7152, 0.0722));
     sky += mix(vec3(luminance), emission, smoothstep(0.0003, 0.014, luminance));
   }
-  // Extinction of whatever lies behind the haze near the horizon: a little dimmer and warmer.
-  sky *= mix(vec3(1.0), vec3(1.0, 0.93, 0.82), (1.0 - smoothstep(0.0, 6.0, altd)) * 0.5);
+  // The Sun's disc, far brighter than the screen can show; the bloom and the film do the rest.
+  float cs = dot(d, uSunDir), size = max(0.00466, 0.9 / uFocal);
+  float off = acos(clamp(cs, -1.0, 1.0));
+  vec3 sunDisc = exp(-vec3(0.30, 0.62, 1.30) * 0.085 * (uLand > 0.5 ? min(airmass(alt), 38.0) : 1.0)) * 60.0;
+  sky += sunDisc * (1.0 - smoothstep(size * 0.92, size * 1.06, off)) * (1.0 - uPall) * (uLand > 0.5 || uSunDir.z > 0.0 ? 1.0 : 0.25);
+  // High ice cloud: thin combed streaks, lit through from behind.
+  if (uCirrus > 0.0 && d.z > 0.015) {
+    vec2 q = d.xy / (d.z + 0.06);
+    vec2 w = mat2(0.62, 0.78, -0.78, 0.62) * q + 0.9 * vec2(n2(q * 0.8), n2(q * 0.8 + 9.0)) + 0.3 * vec2(n2(q * 2.3 + 2.0), n2(q * 2.3 + 5.0));
+    float n = n2(w * vec2(0.7, 1.1)) * 0.40 + n2(w * vec2(1.6, 2.9) + 3.0) * 0.24 + n2(w * vec2(3.6, 7.4) + 8.0) * 0.17
+      + n2(w * vec2(8.0, 18.0)) * 0.11 + n2(w * vec2(19.0, 41.0)) * 0.08;
+    float c = smoothstep(0.44, 0.92, n) * (0.4 + 0.6 * n2(q * 0.9 + 4.0)) * uCirrus * smoothstep(0.02, 0.16, d.z) * 0.8;
+    vec3 glow = sunLight() * (0.20 + 0.10 * cs * cs + 0.55 * pow(max(cs, 0.0), 24.0)) + (uZen + uHor) * 0.42
+      + uFlashCol * (0.03 + 0.10 * pow(max(dot(d, uFlashDir), 0.0), 6.0));
+    sky = mix(sky, glow, c * (1.0 - uPall));
+    star *= 1.0 - c;
+  }
+  star *= 1.0 - uPall;
   // Soft horizon: haze thickens into the ground over a fraction of a degree instead of a hard edge.
   vec3 hazeEdge = mix(uGround, sky, 0.45);
   float edge = smoothstep(-0.6, 0.35, altd);
   vec3 col = altd < -0.6 ? uGround : mix(hazeEdge, sky + star, edge);
-  col = toSrgb(col);
-  col += (hash(gl_FragCoord.xy + fract(uTime * 0.37) * 311.0) - 0.5) / 255.0;   // dither away banding
+  col *= 1.0 - smoothstep(-1.0, 0.5, outside * uFocal);   // the rim of the full sphere
   outColor = vec4(col, 1.0);
+}`;
+
+
+  const AIR = `${SKY_LIB}
+uniform vec2 uAirSize;
+void main() {
+  vec2 p = gl_FragCoord.xy / uAirSize;
+  float az = p.x * 6.2831853, v = p.y * 2.0 - 1.0, h = sign(v) * v * v * 1.5707963;
+  outColor = vec4(air(vec3(sin(az) * cos(h), cos(az) * cos(h), sin(h))), 1.0);
+}`;
+  const LAY = `
+precision highp float;
+uniform sampler2D uFrom; uniform vec2 uInto;
+out vec4 outColor;
+void main() { outColor = texture(uFrom, gl_FragCoord.xy * uInto); }`;
+  // Quarter size in one go: four soft taps cover the 4 x 4 pixels.
+  const QUARTER = `
+precision highp float;
+uniform sampler2D uFrom; uniform vec2 uStep; uniform float uFirst;
+out vec4 outColor;
+vec3 tap(vec2 o) { return min(texture(uFrom, gl_FragCoord.xy * 4.0 * uStep + o * uStep).rgb, vec3(400.0)); }
+void main() { outColor = vec4((tap(vec2(-1, -1)) + tap(vec2(1, -1)) + tap(vec2(-1, 1)) + tap(vec2(1, 1))) * 0.25, 1.0); }`;
+
+  // ---- the "film": what the bright picture becomes on screen
+  const COPY = `
+precision highp float;
+uniform sampler2D uFrom; uniform vec2 uStep; uniform float uFirst;
+out vec4 outColor;
+vec3 tap(vec2 o) { return min(texture(uFrom, gl_FragCoord.xy * 2.0 * uStep + o * uStep).rgb, vec3(400.0)); }
+void main() {   // half size, 13 taps in five overlapping boxes: no flicker from tiny bright points
+  vec3 a = tap(vec2(-2,-2)), b = tap(vec2(0,-2)), c = tap(vec2(2,-2)), d = tap(vec2(-2,0)), e = tap(vec2(0)), f = tap(vec2(2,0)),
+       g = tap(vec2(-2,2)), h = tap(vec2(0,2)), i = tap(vec2(2,2)), j = tap(vec2(-1,-1)), k = tap(vec2(1,-1)), l = tap(vec2(-1,1)), m = tap(vec2(1,1));
+  outColor = vec4((j + k + l + m) * 0.125 + (a + c + g + i) * 0.03125 + (b + d + f + h) * 0.0625 + e * 0.125, 1.0);
+}`;
+  const SPREAD = `
+precision highp float;
+uniform sampler2D uFrom; uniform vec2 uStep; uniform float uGain;
+uniform vec2 uInto;
+out vec4 outColor;
+void main() {
+  vec2 uv = gl_FragCoord.xy * uInto;
+  vec3 s = texture(uFrom, uv).rgb * 4.0;
+  for (int i = -1; i <= 1; i += 2) {
+    s += (texture(uFrom, uv + vec2(float(i), 0.0) * uStep).rgb + texture(uFrom, uv + vec2(0.0, float(i)) * uStep).rgb) * 2.0;
+    s += texture(uFrom, uv + vec2(float(i), 1.0) * uStep).rgb + texture(uFrom, uv + vec2(float(i), -1.0) * uStep).rgb;
+  }
+  outColor = vec4(s / 16.0 * uGain, 1.0);
+}`;
+  const FILM = `
+precision highp float;
+uniform sampler2D uFrom, uBloom;
+uniform vec2 uInto;
+uniform float uTime, uBloomGain, uFilm, uGrain;
+out vec4 outColor;
+float hash(vec2 p) { vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+void main() {
+  vec2 uv = gl_FragCoord.xy * uInto;
+  vec3 c = texture(uFrom, uv).rgb + texture(uBloom, uv).rgb * uBloomGain;
+  c *= uFilm;
+  // Below 0.6 the picture is left as it is; above, it rolls off softly, and light too bright for one
+  // colour spills into the others, so it burns out to white.
+  float top = max(c.r, max(c.g, c.b));
+  c = mix(c, vec3(dot(c, vec3(0.3, 0.55, 0.15))) + 0.25 * c, 0.75 * smoothstep(1.2, 9.0, top));
+  c = mix(c, 0.6 + 0.4 * (1.0 - exp(-(c - 0.6) / 0.4)), step(0.6, c));
+  c = clamp(c, 0.0, 1.0);
+  c = mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
+  vec2 g = gl_FragCoord.xy + fract(uTime * 0.37) * 311.0;
+  float n = hash(g) + hash(g + 71.7) - 1.0;
+  c += n / 255.0 + n * uGrain * (0.25 + sqrt(max(c, 0.0))) * (1.0 - c);   // dither away banding, plus sensor noise
+  outColor = vec4(c, 1.0);
 }`;
 
   async function fetchMap(url) {
@@ -316,8 +479,10 @@ void main() {
     }
 
     const uniforms = { uSky: { value: null }, uRes: { value: new THREE.Vector2() }, uHasTex: { value: 0 } };
-    const inputs = ['F', 'R', 'U', 'focal', 'lat', 'lst', 'time', 'exposure', 'thresh', 'starBoost',
+    const inputs = ['F', 'R', 'U', 'focal', 'curve', 'land', 'lat', 'lst', 'time', 'exposure', 'thresh', 'starBoost',
       'pollution', 'domeAz', 'zen', 'hor', 'dome', 'ground', 'sunDir', 'sunCol', 'moonDir', 'moonCol', 'eclPole', 'natural',
+      'flashDir', 'flashCol', 'pall', 'cirrus', 'scene',
+      'near', 'nearB', 'paint', 'wood', 'wave', 'waveB',
       'activity', 'auroraTime', 'auroraVisibility', 'foldDepth', 'rayContrast', 'curtainHeight', 'upperRed', 'pinkFringe', 'pinkGlow', 'purpleGlow', 'tealTint', 'greenHeight', 'redHeight', 'pinkHeight', 'purpleHeight', 'fringeHeight'];
     const bindings = inputs.map(key => {
       const uniform = { value: null };
@@ -337,11 +502,68 @@ void main() {
     const camera = new THREE.Camera();
     const auroraTarget = new THREE.WebGLRenderTarget(1, 1, { depthBuffer: false });
     uniforms.uAurora = { value: auroraTarget.texture };
+    uniforms.uRipple = { value: 3 };
     uniforms.uPassSize = { value: new THREE.Vector2() };
     const auroraMaterial = new THREE.RawShaderMaterial({
       uniforms, vertexShader: VS, fragmentShader: auroraFragment, glslVersion: THREE.GLSL3,
       depthTest: false, depthWrite: false
     });
+
+    // The picture is built in light, not in screen colours: values far above 1 for the Sun or a
+    // fireball. Steps: sky -> impact clouds -> meteors -> (half-size copy for the lake) -> landscape
+    // -> bloom -> film (exposure, roll-off, grain).
+    const deep = renderer.extensions.has('EXT_color_buffer_float') || renderer.extensions.has('EXT_color_buffer_half_float');
+    const HALF_FLOAT = 1016, UBYTE = 1009, LINEAR = 1006;
+    const target = (w = 1, h = 1) => {
+      const t = new THREE.WebGLRenderTarget(w, h, { depthBuffer: false, type: deep ? HALF_FLOAT : UBYTE, minFilter: LINEAR, magFilter: LINEAR });
+      if (!deep) t.texture.colorSpace = THREE.SRGBColorSpace;
+      return t;
+    };
+    const picture = target(), mirror = target(), blooms = Array.from({ length: 6 }, () => target()), landLayer = target(), airMap = target(384, 192);
+    airMap.texture.wrapS = THREE.RepeatWrapping;
+    const filter = (fragmentShader, uniforms, extra) => new THREE.RawShaderMaterial({ uniforms, vertexShader: VS, fragmentShader,
+      glslVersion: THREE.GLSL3, depthTest: false, depthWrite: false, ...extra });
+    const v2 = () => ({ value: new THREE.Vector2() });
+    const halve = filter(COPY, { uFrom: { value: null }, uStep: v2(), uFirst: { value: 0 } });
+    const quarter = filter(QUARTER, { uFrom: { value: null }, uStep: v2(), uFirst: { value: 0 } });
+    const lay = filter(LAY, { uFrom: { value: null }, uInto: v2() }, { transparent: true, premultipliedAlpha: true });
+    const spread = filter(SPREAD, { uFrom: { value: null }, uStep: v2(), uInto: v2(), uGain: { value: 1 } }, { transparent: true, blending: 2 });
+    const film = filter(FILM, { uFrom: { value: null }, uBloom: { value: null }, uInto: v2(), uTime: { value: 0 },
+      uBloomGain: { value: 1 }, uFilm: { value: 1 }, uGrain: { value: 0 } });
+    uniforms.uNoise = { value: new THREE.Texture() };
+    uniforms.uGroundTex = { value: new THREE.Texture() };
+    uniforms.uTreeTex = { value: new THREE.Texture() };
+    uniforms.uMirror = { value: mirror.texture };
+    uniforms.uAir = { value: airMap.texture };
+    const airMaterial = filter(AIR, { ...uniforms, uAirSize: { value: new THREE.Vector2(384, 192) } });
+    // Two builds of the landscape: the plain one leaves out everything only an impact needs, which
+    // keeps it small; the second one is made when the first impact plays.
+    const landMaterials = [];
+    const landMaterial = close => landMaterials[close] ||= new THREE.RawShaderMaterial({ uniforms, vertexShader: VS,
+      fragmentShader: `#define CLOSE_BY ${close}\n` + SKY_LIB + Land.FRAGMENT,
+      glslVersion: THREE.GLSL3, depthTest: false, depthWrite: false, transparent: true, premultipliedAlpha: true });
+    let dataReady = false;
+    function makeData() {   // the noise and the shape of the land; made again when a lost context comes back
+      dataReady = true;
+      const N = 256, v = new Uint8Array(N * N), px = new Uint8Array(N * N * 4);
+      let h = 1234567;
+      for (let i = 0; i < v.length; i++) { h = Math.imul(h ^ (h >>> 15), 2246822507) + 0x9E3779B9 | 0; v[i] = (h ^ (h >>> 13)) >>> 24; }
+      for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+        px[(y * N + x) * 4] = v[((y + 239) & 255) * N + ((x + 37) & 255)];
+        px[(y * N + x) * 4 + 1] = v[y * N + x];
+      }
+      const put = (holder, w, hh, internal, type, data, f, wrap) => {
+        renderer.properties.remove(holder);
+        const tex = rawTexture(holder, w, hh, internal, f);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap);
+        unpackPlain();
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, hh, gl.RGBA, type, data);
+        return tex;
+      };
+      put(uniforms.uNoise.value, N, N, gl.RGBA8, gl.UNSIGNED_BYTE, px, gl.LINEAR, gl.REPEAT);
+      put(uniforms.uGroundTex.value, Land.GW, 2, gl.RGBA32F, gl.FLOAT, Land.ground, gl.NEAREST, gl.CLAMP_TO_EDGE);
+      put(uniforms.uTreeTex.value, Land.CELLS, Land.ROWS, gl.RGBA32F, gl.FLOAT, Land.trees, gl.NEAREST, gl.CLAMP_TO_EDGE);
+    }
 
     // Phones drop the WebGL context when memory runs short (or the tab sits in the background).
     // Ask for it back, keep the decoded map, and upload it again once the context returns.
@@ -357,6 +579,10 @@ void main() {
       const texture = uniforms.uSky.value;
       if (texture) texture.needsUpdate = true;
       auroraTarget.dispose();
+      for (const t of [picture, mirror, landLayer, airMap, ...blooms]) t.dispose();
+      fresh = 0;
+      dataReady = false;
+      impact.reset();
       // the old GL objects are gone: start empty; tiles are fetched again (from the cache) as needed
       if (tiles?.gpu) { tiles.gpu = false; tiles.entries.clear(); tiles.uploads = []; for (let i = 0; i < MAX_LEVELS; i++) uniforms['uTileGrid' + i].value[3] = 0; }
       listeners.restored.forEach(fn => fn());
@@ -368,7 +594,7 @@ void main() {
       texture.flipY = false;
       texture.colorSpace = THREE.SRGBColorSpace;
       texture.wrapS = THREE.RepeatWrapping;
-      texture.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+      texture.anisotropy = Math.min(phone ? 3 : 8, renderer.capabilities.getMaxAnisotropy());
       texture.needsUpdate = true;
       try {
         renderer.initTexture(texture);
@@ -509,9 +735,11 @@ void main() {
       const cells = [];
       for (let j = 0; j <= ny; j++) for (let i = 0; i <= nx; i++) {
         const sx = (i / nx - 0.5) * w / u.focal, sy = (j / ny - 0.5) * h / u.focal;
-        let dx = u.F[0] + u.R[0] * sx + u.U[0] * sy, dy = u.F[1] + u.R[1] * sx + u.U[1] * sy, dz = u.F[2] + u.R[2] * sx + u.U[2] * sy;
-        const n = Math.hypot(dx, dy, dz); dx /= n; dy /= n; dz /= n;
-        if (dz < -0.02) continue;   // below the horizon: the ground covers it
+        const r = Math.hypot(sx, sy), theta = u.curve > 1e-4 ? Math.atan(u.curve * r) / u.curve : r;
+        if (theta > Math.PI) continue;
+        const c = Math.cos(theta), q = r > 1e-9 ? Math.sin(theta) / r : 1;
+        const [dx, dy, dz] = [0, 1, 2].map(i => u.F[i] * c + (u.R[i] * sx + u.U[i] * sy) * q);
+        if (u.land && dz < -0.02) continue;   // below the horizon: the ground covers it
         const dec = Math.asin(Math.max(-1, Math.min(1, sl * dz + cl * dy)));
         const ra = u.lst - Math.atan2(-dx, cl * dz - sl * dy);
         let mu = 0.5 - ra / (2 * Math.PI); mu -= Math.floor(mu);
@@ -612,31 +840,154 @@ void main() {
       }
     }
 
+    // Draw one full-screen step into a target (null = the screen), over what is there or in its place.
+    function step(mat, into) {
+      renderer.setRenderTarget(into);
+      mesh.material = mat;
+      renderer.render(scene, camera);
+      mesh.material = material;
+    }
+    // How much to spend, from the lightest to the richest. size: scale of the picture; cloud: pixels for
+    // smoke and dust; steps: how finely those are sampled; every: the land and the clouds are redrawn
+    // once in so many frames while you hold still (the sky, meteors and fireball always are); ripple:
+    // samples per reflection; halo: whether the bloom starts at half size (else at a quarter).
+    const phone = matchMedia('(pointer: coarse)').matches;
+    const LEVELS = [
+      { size: 0.50, cloud: 60e3, steps: 0.55, every: 3, ripple: 1, halo: false },
+      { size: 0.62, cloud: 110e3, steps: 0.7, every: 2, ripple: 1, halo: false },
+      { size: 0.80, cloud: 180e3, steps: 0.8, every: 2, ripple: 2, halo: false },
+      { size: 1, cloud: 300e3, steps: 1, every: 2, ripple: 2, halo: false },
+      { size: 1, cloud: 640e3, steps: 1, every: 1, ripple: 3, halo: true },
+      { size: 1, cloud: 1.5e6, steps: 1.7, every: 1, ripple: 5, halo: true },
+      { size: 1.5, cloud: 2.4e6, steps: 2, every: 1, ripple: 5, halo: true },   // finer than the screen, for clean edges
+    ];
+    // The level follows the measured frame rate: down when frames come late, up again when there is
+    // room. Plain skies and impacts each keep their own.
+    const ceiling = () => phone ? 4 : (window.devicePixelRatio || 1) < 1.5 ? 6 : 5;
+    const gear = { plain: { level: phone ? 3 : 4, top: 9 }, impact: { level: phone ? 2 : 4, top: 9 } };
+    let pace = 16.7, auto = true, lastFrame = 0, times = [], calm = 0, tried = null, mode = 'plain', rest = 0;
+    function watchSpeed(impactOn) {
+      const t = performance.now(), ms = t - lastFrame, was = mode;
+      if (ms < 1000) pace += (ms - pace) * 0.05;
+      lastFrame = t; mode = impactOn ? 'impact' : 'plain';
+      if (mode !== was) { times = []; calm = 0; tried = null; rest = 12; }   // the first frames also build shaders
+      if (!auto || document.hidden || ms > 1000) return;
+      if (rest > 0) { rest--; return; }
+      times.push(ms);
+      const late = times.length >= 8 && times.reduce((a, b) => a + b) > 900;    // really slow: don't wait for a full count
+      if (times.length < 30 && !late) return;
+      const typical = times.slice().sort((a, b) => a - b)[times.length >> 1], g = gear[mode];
+      times = [];
+      const go = (level, why) => { tried = { from: g.level, ms: typical, why }; g.level = level; rest = 6; calm = 0; };
+      if (tried?.why === 'down' && tried.ms > 21 && typical > tried.ms * 0.93) {
+        // Lighter but no faster: something else sets the pace (a battery saver, say). Take it back and stay.
+        g.level = tried.from; g.still = true; tried = null; return;
+      }
+      if (typical > 22 && !g.still) {
+        if (tried?.why === 'up') g.top = tried.from;          // that was too much; don't try it again
+        if (g.level > 0) go(Math.max(0, g.level - (typical > 45 ? 2 : 1)), 'down');
+        return;
+      }
+      tried = null;
+      if (typical < 18.5 && ++calm >= 5 && g.level < Math.min(ceiling(), g.top)) go(g.level + 1, 'up');
+    }
+    let fresh = 0, seenView = '';   // frames the land layer is still good for
     function render(u) {
       if (lost) return;
+      watchSpeed(!!u.impact);
+      const now = LEVELS[Math.min(gear[mode].level, LEVELS.length - 1)];
+      if (!dataReady) makeData();
       updateTiles(u);
-      const size = uniforms.uRes.value;
-      if (size.x !== canvas.width || size.y !== canvas.height) {
-        size.set(canvas.width, canvas.height);
-        renderer.setSize(size.x, size.y, false);
+      if (screen.x !== canvas.width || screen.y !== canvas.height) {
+        screen.set(canvas.width, canvas.height);
+        renderer.setSize(screen.x, screen.y, false);
       }
+      const big = now.size > 1 ? Math.min(now.size, Math.sqrt(7e6 / (screen.x * screen.y))) : now.size, size1 = Math.max(Math.min(1, now.size), big);
+      const w = Math.max(2, Math.round(screen.x * size1)), h = Math.max(2, Math.round(screen.y * size1));
+      const size = uniforms.uRes.value.set(w, h), scale = h / screen.y;
+      picture.setSize(w, h);
       for (const { key, uniform } of bindings) uniform.value = u[key];
+      uniforms.uFocal.value = u.focal * scale;
+      uniforms.uRipple.value = now.ripple;
+      renderer.autoClear = false;
+      // While you look around everything is redrawn; holding still, the slow parts may take turns.
+      const view = [w, h, u.focal, u.curve, u.land, u.scene, ...u.F].join();
+      const held = view === seenView;
+      seenView = view;
+      if (!held || fresh <= 0) fresh = now.every;
+      fresh--;
+      const redraw = now.every === 1 || !held || fresh === now.every - 1;
+
+      step(airMaterial, airMap);
       if (u.auroraVisibility > 0) {
         const passSize = uniforms.uPassSize.value;
         passSize.set(Math.ceil(size.x / 2), Math.ceil(size.y / 2));
         auroraTarget.setSize(passSize.x, passSize.y);
-        renderer.setRenderTarget(auroraTarget);
-        mesh.material = auroraMaterial;
-        renderer.render(scene, camera);
-        mesh.material = material;
-        renderer.setRenderTarget(null);
+        step(auroraMaterial, auroraTarget);
       }
-      renderer.render(scene, camera);
+      step(material, picture);
+      // the clouds go in the frames between those of the land
+      if (u.impact) impact.render(u.impact, picture, step, now, now.every === 1 || !held || fresh === 0);
+      renderer.setRenderTarget(picture);
+      meteors.render(u.width, u.height);
+
+      const shrink = (from, fw, fh, into, mat = halve, by = 1) => {
+        into.setSize(Math.max(1, fw >> by), Math.max(1, fh >> by));
+        mat.uniforms.uFrom.value = from.texture;
+        mat.uniforms.uStep.value.set(1 / fw, 1 / fh);
+        step(mat, into);
+      };
+      if (u.land) {
+        if (redraw && !u.scene[0] && !u.scene[1]) {          // ice and desert mirror nothing
+          if (now.halo) shrink(picture, w, h, mirror); else shrink(picture, w, h, mirror, quarter, 2);
+        }
+        const mat = landMaterial(u.near[3] > 0 || u.wood[2] > 0 || u.wave[3] > 0 ? 1 : 0);
+        if (now.every === 1) step(mat, picture);
+        else {
+          if (redraw) {
+            landLayer.setSize(w, h);
+            renderer.setRenderTarget(landLayer);
+            renderer.setClearAlpha(0);
+            renderer.clear(true, false, false);
+            step(mat, landLayer);
+          }
+          lay.uniforms.uFrom.value = landLayer.texture;
+          lay.uniforms.uInto.value.set(1 / w, 1 / h);
+          step(lay, picture);
+        }
+      }
+      let from = picture, fw = w, fh = h;
+      const glows = now.halo ? blooms : blooms.slice(1);
+      for (const b of glows) {
+        const by = b === blooms[1] && !now.halo ? 2 : 1;
+        shrink(from, fw, fh, b, by === 2 ? quarter : halve, by);
+        from = b; fw = Math.max(1, fw >> by); fh = Math.max(1, fh >> by);
+      }
+      for (let i = glows.length - 1; i > 0; i--) {
+        const a = glows[i], b = glows[i - 1];
+        spread.uniforms.uFrom.value = a.texture;
+        spread.uniforms.uStep.value.set(1 / a.width, 1 / a.height);
+        spread.uniforms.uInto.value.set(1 / b.width, 1 / b.height);
+        step(spread, b);
+      }
+      const f = film.uniforms;
+      f.uFrom.value = picture.texture; f.uBloom.value = glows[0].texture;
+      f.uInto.value.set(1 / screen.x, 1 / screen.y);
+      f.uTime.value = performance.now() / 1000;
+      f.uBloomGain.value = now.halo ? 0.035 : 0.042; f.uFilm.value = u.film; f.uGrain.value = u.grain;
+      step(film, null);
     }
+    const screen = new THREE.Vector2();
+    const meteors = createMeteorPass(renderer, camera, uniforms);
+    const impact = createImpactPass(renderer, uniforms, SKY_LIB);
 
     return {
       maxTexture: renderer.capabilities.maxTextureSize,
-      load, render, setTiles,
+      load, render, setTiles, meteors,
+      // how richly it is drawn now, 0 (lightest) to 6; setting it stops the automatic choice
+      get fps() { return Math.round(1000 / pace); },
+      get quality() { return gear[mode].level; },
+      set quality(q) { gear.plain.level = gear.impact.level = q; auto = false; },
       // high-resolution tiles: map width (0 = off), tiles in view and how many of them have loaded
       get tileInfo() {
         if (!tiles) return { width: 0, wanted: 0, ready: 0 };

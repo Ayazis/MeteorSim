@@ -249,9 +249,12 @@
   // ------------------------------------------------------------------ state
   const S = { rate: 44, shower: 'leonids', lm: 6.5, timeScale: 1, mode: 'sky', showRadiant: false, comet: false, guide: false };
   S.cardinals = true;
+  S.landscape = true;
+  S.planets = true;          // coloured dots and names on the planets, and the Sun's name
+  S.planetPath = 'off';      // 'day': tonight's arc across the sky; 'stars': the wander among the stars
   let radRa = 0, radDec = 0; // the radiant, fixed among the stars
   let radVec = [0, 0, 1];
-  let radFactor = 1;         // sin(radiant altitude): the share of the ZHR you can see
+  let radFactor = 1;         // sin(radiant altitude): the share of the ZHR you can see (all of it without a landscape)
 
   // Observer and clock. clockMs is the simulated UTC time; it runs at the chosen speed.
   const OBS = { name: SITES[0].name, lat: SITES[0].lat, lon: SITES[0].lon, tz: SITES[0].tz };
@@ -291,6 +294,23 @@
   const MIN_FOV = 1;       // degrees: close enough to fill the screen with the Moon
   const cam = { yaw: 108 * DEG, pitch: 24 * DEG, fov: 100 * DEG };
   let W = 0, H = 0, DPR = 1, focal = 1;
+  // The lens. A point at angle theta from the view centre lands at r = tan(k*theta)/k focal lengths:
+  // k = 1 is an ordinary (rectilinear) view, up to 100 degrees wide. Zooming out further bends it
+  // through stereographic (k = 0.5, at 180) into an equidistant fisheye (k = 0, from 260), which can
+  // show the whole dome or even the whole sphere. The shader's sightLine() does the same.
+  const FLAT_FOV = 100 * DEG;
+  let curve = 1, thetaMax = 1.5408;   // k, and the largest angle from the centre that can be drawn
+  const curveFor = fov => clamp(fov <= Math.PI ? 1 - 0.5 * (fov - FLAT_FOV) / (Math.PI - FLAT_FOV)
+    : 0.5 * (260 * DEG - fov) / (80 * DEG), 0, 1);
+  const lensR = th => curve > 1e-4 ? Math.tan(curve * th) / curve : th;
+  const lensTheta = r => curve > 1e-4 ? Math.atan(curve * r) / curve : r;
+  // cam.fov runs along the long side of the screen; past 360 degrees it only shrinks the sphere.
+  let fovLimit = 0;                   // set while an impact replays (radians, 0 = none)
+  const aspectNow = () => Math.max(W, H) / Math.max(1, Math.min(W, H));
+  const domeFov = () => 190 * DEG * aspectNow();     // fits the sky dome on the short side
+  const maxFov = () => fovLimit || Math.max((S.landscape ? 200 : 366) * DEG * aspectNow(), FLAT_FOV);
+  // How much sky the short side of the screen spans, radians.
+  const shortFov = () => 2 * Math.min(Math.PI, lensTheta(Math.min(W, H) / 2 / focal));
   let F = [0, 1, 0], R = [1, 0, 0], U = [0, 0, 1];
   let skyDirty = true, skyRough = false, lastCamMove = -1e9;
 
@@ -405,29 +425,55 @@
   const hudRes = document.getElementById('hudRes');
   const kLabel = w => w ? `${Math.round(w / 1024)}K` : '–';
   let resInfoReady = false;   // the Moon's map state is declared further down
+  // The view's width in words: degrees, or how much of the sky fits on the screen.
+  function fovLabel(hud) {
+    const f = cam.fov / DEG, s = shortFov() / DEG;
+    if (s >= 350) return 'Full sphere';
+    if (s >= 178) return 'All sky';
+    return `${hud ? 'FOV ' : ''}${f < 10 && hud ? f.toFixed(1) : Math.min(360, Math.round(f))}°`;
+  }
   function updateResInfo() {
     if (!hudRes || !resInfoReady) return;
-    const f = cam.fov / DEG;
     let stars = skyLive() ? kLabel(sky.textureSize) + (sky8k && sky.textureSize < 8192 ? ' → 8K…' : '') : 'generated';
     const ti = skyLive() ? sky.tileInfo : null;
     if (ti && ti.wanted) stars += ` + ${kLabel(ti.width)} tiles` + (ti.ready < ti.wanted ? ` ${ti.ready}/${ti.wanted}…` : '');
     const moonTxt = kLabel(moonMap.w) + (moonMap.loading ? ` → ${kLabel(moonMap.loading)}…` : '');
-    hudRes.textContent = `FOV ${f < 10 ? f.toFixed(1) : Math.round(f)}° · star map ${stars} · Moon ${moonTxt}`;
+    hudRes.textContent = `${fovLabel(true)} · star map ${stars} · Moon ${moonTxt}` + (skyLive() ? ` · detail ${sky.quality}/6, ${sky.fps} fps` : '');
   }
 
   function updateCam() {
-    cam.pitch = clamp(cam.pitch, -8 * DEG, 85 * DEG);
-    cam.fov = clamp(cam.fov, MIN_FOV * DEG, 120 * DEG);
+    cam.pitch = clamp(cam.pitch, S.landscape ? -8 * DEG : -90 * DEG, 90 * DEG);
+    cam.fov = clamp(cam.fov, MIN_FOV * DEG, maxFov());
     cam.yaw = ((cam.yaw % TAU) + TAU) % TAU;
     F = dir(cam.yaw, cam.pitch);
     R = [Math.cos(cam.yaw), -Math.sin(cam.yaw), 0];
     U = cross(R, F);
-    focal = (Math.max(W, H) / 2) / Math.tan(cam.fov / 2);
+    curve = curveFor(cam.fov);
+    thetaMax = Math.min(Math.PI, 1.5408 / Math.max(curve, 1e-4));
+    focal = (Math.max(W, H) / 2) / lensR(cam.fov / 2);
     skyDirty = true;
     lastCamMove = performance.now();
     drawCompass();
     wantSky8k();
     updateResInfo();
+  }
+
+  // Zooming by hand. Standing in the landscape, the view tips up toward the zenith while it widens,
+  // so that zooming all the way out ends in the whole sky dome; zooming in tips it back down.
+  let homePitch = cam.pitch, tippedPitch = cam.pitch;
+  const tipFor = fov => smooth(130 * DEG, domeFov(), fov);
+  function zoomTo(fov) {
+    fov = clamp(fov, MIN_FOV * DEG, maxFov());
+    const t0 = tipFor(cam.fov), t1 = tipFor(fov);
+    if (t0 <= 0) homePitch = cam.pitch;
+    else homePitch = clamp(homePitch + cam.pitch - tippedPitch, 0, 90 * DEG);   // looked around meanwhile
+    if (S.landscape) {
+      if (t1 > t0) cam.pitch += (90 * DEG - cam.pitch) * (t1 - t0) / (1 - t0);
+      else if (t0 > 0) cam.pitch = homePitch + (cam.pitch - homePitch) * t1 / t0;
+    } else homePitch = cam.pitch;
+    cam.fov = fov;
+    updateCam();
+    tippedPitch = cam.pitch;
   }
 
   // ---- compass: a heading tape in the HUD
@@ -470,14 +516,23 @@
     c.beginPath(); c.moveTo(cw / 2 - 4, 0); c.lineTo(cw / 2 + 4, 0); c.lineTo(cw / 2, 5); c.closePath(); c.fill();
     if (compassRead) {
       const az = Math.round(yawD) % 360, alt = Math.round(cam.pitch / DEG);
-      compassRead.textContent = `${az}° ${pointName(yawD)} · ${alt}° up`;
+      compassRead.textContent = `${az}° ${pointName(yawD)} · ${Math.abs(alt)}° ${alt < 0 ? 'down' : 'up'}`;
     }
   }
 
-  // Rectilinear (gnomonic) projection: great circles, and so meteor paths, are straight lines.
+  // Up to 100° wide the projection is rectilinear (gnomonic): great circles, and so meteor paths, are
+  // straight lines. Wider views bend (see `curve`). Returns null for what the lens can't show.
   const _p = [0, 0];
   function project(v) {
     const cz = dot(v, F);
+    if (curve < 1) {
+      const x = dot(v, R), y = dot(v, U), s = Math.hypot(x, y), th = Math.atan2(s, cz);
+      if (th > thetaMax) return null;
+      const q = s > 1e-9 ? lensR(th) / s * focal : focal;
+      _p[0] = W / 2 + x * q;
+      _p[1] = H / 2 - y * q;
+      return _p;
+    }
     if (cz < 0.03) return null;
     _p[0] = W / 2 + (dot(v, R) / cz) * focal;
     _p[1] = H / 2 - (dot(v, U) / cz) * focal;
@@ -485,7 +540,39 @@
   }
   function unproject(x, y) {
     const sx = (x - W / 2) / focal, sy = -(y - H / 2) / focal;
+    if (curve < 1) {
+      const r = Math.hypot(sx, sy), th = Math.min(Math.PI, lensTheta(r)), q = r > 1e-9 ? Math.sin(th) / r : 1, c = Math.cos(th);
+      return norm([0, 1, 2].map(i => F[i] * c + (R[i] * sx + U[i] * sy) * q));
+    }
     return norm([F[0] + R[0] * sx + U[0] * sy, F[1] + R[1] * sx + U[1] * sy, F[2] + R[2] * sx + U[2] * sy]);
+  }
+  // In the full sphere the point behind you is smeared around the rim. A line passing it would be
+  // drawn straight across the screen: true when a and b (screen points) are on either side of it.
+  const acrossRim = (a, b) => curve < 1 && Math.hypot(a[0] - b[0], a[1] - b[1]) > 1.5 * focal
+    && (a[0] - W / 2) * (b[0] - W / 2) + (a[1] - H / 2) * (b[1] - H / 2) < 0;
+  // Add the great circle from a to b to the current path, bent as the lens bends it.
+  function arcTo(c, a, b) {
+    if (curve === 1) {
+      // Clip against the camera plane before the perspective divide.
+      const za = dot(a, F), zb = dot(b, F), near = 0.031;
+      if (za < near && zb < near) return;
+      if (za < near || zb < near) {
+        const t = (near - za) / (zb - za);
+        const cut = a.map((v, i) => v + t * (b[i] - v));
+        if (za < near) a = cut; else b = cut;
+      }
+      c.moveTo(...project(a));
+      c.lineTo(...project(b));
+      return;
+    }
+    const n = Math.max(1, Math.ceil(Math.acos(clamp(dot(a, b), -1, 1)) / (4 * DEG)));
+    let last = null;
+    for (let i = 0; i <= n; i++) {
+      const p = project(norm(mix(a, b, i / n)));
+      if (p && last && !acrossRim(last, p)) c.lineTo(p[0], p[1]);
+      else if (p) c.moveTo(p[0], p[1]);
+      last = p && p.slice();
+    }
   }
   const onScreen = (p, m = 0) => p[0] >= -m && p[0] <= W + m && p[1] >= -m && p[1] <= H + m;
 
@@ -497,6 +584,7 @@
     bl2.width = HAS_FILTER ? bl1.width : Math.ceil(W / 12);
     bl2.height = HAS_FILTER ? bl1.height : Math.ceil(H / 12);
     updateCam();
+    if (el) syncFov();
   }
 
   function makeSprite(size, stops) {
@@ -521,10 +609,9 @@
     const z = srand() * 2 - 1, ph = srand() * TAU, rxy = Math.sqrt(1 - z * z);
     let m = 7.2 + Math.log(1 - srand()) / Math.log(3.1);
     const cr = srand();
-    if (z < -0.05) continue;
     if (m < -1.4) m = -1.4 + srand() * 0.6;
     const col = STAR_COLORS[cr < 0.12 ? 0 : cr < 0.35 ? 1 : cr < 0.7 ? 2 : cr < 0.9 ? 3 : 4];
-    const alt = Math.asin(z), am = airmass(alt);
+    const alt = Math.asin(Math.abs(z)), am = airmass(alt);   // the ones below only show without a landscape
     const rc = reddening(am).map((x, i) => Math.round(col[i] * x));
     const s = { v: [rxy * Math.cos(ph), rxy * Math.sin(ph), z], m, alt, am, css: rgb(rc), rgb: rc,
       mEff: m + EXT_K * (am - 1), ph: srand() * TAU, f: 5 + srand() * 9, f2: 3 + srand() * 5 };
@@ -548,44 +635,17 @@
     const v = [cb * (ct * E1[0] + st * E2[0]) + sb * GP[0],
                cb * (ct * E1[1] + st * E2[1]) + sb * GP[1],
                cb * (ct * E1[2] + st * E2[2]) + sb * GP[2]];
-    if (v[2] < -0.05) continue;
-    const q = { v, w: w * Math.pow(10, -0.4 * EXT_K * (airmass(Math.asin(v[2])) - 1)) };
+    const q = { v, w: w * Math.pow(10, -0.4 * EXT_K * (airmass(Math.asin(Math.abs(v[2]))) - 1)) };
     (i % 10 === 0 ? mwGlow : mw).push(q);
   }
 
-  // Landscape: three layers in degrees of altitude, every 0.05° of azimuth — a distant mountain range,
-  // nearer hills and the treeline in front. Haze makes the far layers a touch lighter.
-  const TN = 7200;   // samples per full circle (every 0.05°)
-  const far = new Float32Array(TN), mid = new Float32Array(TN), near = new Float32Array(TN), terr = new Float32Array(TN);
-  const ridge = x => (1 - Math.abs(Math.sin(x))) ** 2;
-  for (let i = 0; i < TN; i++) {
-    const a = (i / TN) * TAU;
-    const r = (ridge(a * 3 + 0.4) + 0.5 * ridge(a * 7 + 1.9) + 0.25 * ridge(a * 17 + 0.7) + 0.12 * ridge(a * 41 + 2.2)) / 1.87;
-    const range = smooth(0.15, 0.85, 0.5 + 0.5 * Math.sin(a - 1.63));   // the mountains lie to the south
-    far[i] = 0.35 + (0.4 + 3.6 * r ** 1.6) * range;
-    mid[i] = Math.max(0.15, 0.75 + 0.45 * Math.sin(a * 2 + 0.7) + 0.3 * Math.sin(a * 5 + 2.1)
-      + 0.15 * Math.sin(a * 11 + 0.3) + 0.06 * Math.sin(a * 29 + 1.3));
-    near[i] = Math.max(0.05, mid[i] * 0.55 + 0.1 * Math.sin(a * 13 + 1.1));
-  }
-  const forest = a => Math.sin(a * 3 + 1.1) + 0.6 * Math.sin(a * 7 + 0.4) > -0.35;
-  for (let k = 0; k < 2200; k++) {
-    const c = Math.floor(srand() * TN), a = (c / TN) * TAU;
-    if (!forest(a)) continue;
-    const h = 0.6 + srand() * 1.9;
-    const round = srand() < 0.12;
-    const hw = Math.max(2, Math.round((round ? 0.4 : 0.2) * h * 20 * (0.85 + srand() * 0.3)));
-    const base = near[c];
-    for (let j = -hw; j <= hw; j++) {
-      const idx = (c + j + TN) % TN, f = 1 - Math.abs(j) / hw;
-      // conifers: a narrow spire with slightly concave sides; broadleaf trees: a dome
-      const y = round ? base + h * 0.75 * Math.sqrt(1 - (j / hw) ** 2)
-                      : base + h * f ** 1.25 * (0.96 + 0.04 * srand());
-      if (y > near[idx]) near[idx] = y;
-    }
-  }
-  for (let i = 0; i < TN; i++) terr[i] = Math.max(far[i], mid[i], near[i]);
-  const terrIdx = az => ((Math.round((az / DEG) * 20) % TN) + TN) % TN;
-  const terrainAt = az => terr[terrIdx(az)];
+  // The landscape's shapes come from land.js. `scenery` says which country it is and how it lies:
+  // the land can be turned under the sky, which impact replays use to put the lake in view.
+  const { TN, far, mid, near } = window.Land;
+  const scenery = { snow: 0, dry: 0, turn: 0, mist: 0.35 };
+  const terrIdx = az => ((Math.round((az / DEG - scenery.turn) * 20) % TN) + TN) % TN;
+  const terrainAt = az => S.landscape ? (scenery.dry ? Land.terrDry : Land.terr)[terrIdx(az)] : -90;   // no landscape hides nothing
+  const behindLand = v => S.landscape && Math.asin(clamp(v[2], -1, 1)) <= terrainAt(azOf(v)) * DEG;
 
   // Comet: a bright one low in the east before dawn. It sits still among the stars over a night's
   // watch. The gas (ion) tail points straight away from the Sun; the dust tail curves behind it.
@@ -669,7 +729,7 @@
       c.clearRect(0, 0, bg.width, bg.height);
       c.setTransform(DPR, 0, 0, DPR, 0, 0);
       c.globalCompositeOperation = 'lighter';
-      if (S.comet) drawComet(c, quick);
+      if (S.comet && !replay) drawComet(c, quick);
       c.globalAlpha = 1;
       c.globalCompositeOperation = 'source-over';
       return;
@@ -678,14 +738,27 @@
     c.globalCompositeOperation = 'source-over';
     c.globalAlpha = 1;
     const col = skyColors();
-    const yH = H / 2 + Math.tan(cam.pitch) * focal;            // horizon line (no camera roll)
-    const y35 = H / 2 - Math.tan(35 * DEG - cam.pitch) * focal;
-    const g = c.createLinearGradient(0, yH, 0, y35);
-    g.addColorStop(0, rgb(mix(col.hor, col.dome, 0.5)));
-    g.addColorStop(0.35, rgb(mix(col.hor, col.zen, 0.65)));
-    g.addColorStop(1, rgb(col.zen));
-    c.fillStyle = g;
-    c.fillRect(0, 0, W, H);
+    const low = mix(col.hor, col.dome, 0.5), haze = mix(col.hor, col.zen, 0.65);
+    if (!S.landscape || curve < 1) {
+      c.fillStyle = rgb(col.zen);
+      c.fillRect(0, 0, W, H);
+      for (let a = 34; S.landscape && a >= 0; a -= 2) {   // bands of haze down to the horizon
+        fillLayer(c, null, rgb(a > 12 ? mix(haze, col.zen, (a - 12) / 23) : mix(low, haze, a / 12)), a);
+      }
+      if (!S.landscape && curve < 1) {   // only the sphere itself is sky
+        c.fillStyle = '#000';
+        c.beginPath(); c.rect(0, 0, W, H); c.arc(W / 2, H / 2, lensR(thetaMax) * focal, 0, TAU); c.fill('evenodd');
+      }
+    } else {
+      const yH = H / 2 + Math.tan(cam.pitch) * focal;            // horizon line (no camera roll)
+      const y35 = H / 2 - Math.tan(35 * DEG - cam.pitch) * focal;
+      const g = c.createLinearGradient(0, yH, 0, y35);
+      g.addColorStop(0, rgb(low));
+      g.addColorStop(0.35, rgb(haze));
+      g.addColorStop(1, rgb(col.zen));
+      c.fillStyle = g;
+      c.fillRect(0, 0, W, H);
+    }
 
     c.globalCompositeOperation = 'lighter';
     const mwVis = clamp((lmNow - 4.6) / 1.6, 0, 1);
@@ -695,6 +768,7 @@
       for (const [pts, deg, alpha] of layers) {
         const sz = Math.max(4, focal * Math.tan(deg * DEG));
         for (const q of pts) {
+          if (S.landscape && q.v[2] < -0.05) continue;
           const p = project(q.v);
           if (!p || !onScreen(p, sz)) continue;
           c.globalAlpha = q.w * alpha * mwVis;
@@ -703,7 +777,7 @@
       }
     }
     for (const s of faintStars) {
-      if (s.mEff > lmNow) continue;
+      if (s.mEff > lmNow || (S.landscape && s.v[2] < -0.05)) continue;
       const p = project(s.v);
       if (!p || !onScreen(p, 2)) continue;
       const vis = lmNow - s.mEff;
@@ -747,45 +821,79 @@
     c.beginPath(); c.arc(x, y, 1.3, 0, TAU); c.fill();
   }
 
-  function fillLayer(c, arr, color) {
+  // Fill everything below a skyline: `arr` in degrees per TN step of azimuth, or a flat altitude.
+  // The skyline is a closed ring around you. Whatever part the lens can't show is pinned to the edge
+  // of its reach, so the ring stays whole; then the ground is either its inside or its outside.
+  function fillLayer(c, arr, color, flat = 0) {
+    const altAt = arr ? az => arr[terrIdx(az)] : () => flat;
+    const reach = Math.min(thetaMax, Math.PI - 1e-3), rim = lensR(reach) * focal;
+    const fine = Math.max(1, Math.floor(0.6 / (0.05 * focal * DEG)));   // samples of 0.05° per step
+    let last = null;
     c.beginPath();
-    let first = true, firstX = 0, lastX = 0;
-    for (let d = -1760; d <= 1760; d++) {
-      const az = cam.yaw + d * 0.05 * DEG;
-      const p = project(dir(az, arr[terrIdx(az)] * DEG));
-      if (!p) continue;
-      if (first) { c.moveTo(p[0], p[1]); firstX = p[0]; first = false; } else c.lineTo(p[0], p[1]);
-      lastX = p[0];
+    for (let d = -3600; d < 3600;) {
+      const az = cam.yaw + d * 0.05 * DEG, v = dir(az, altAt(az) * DEG);
+      const x = dot(v, R), y = dot(v, U), s = Math.hypot(x, y) || 1e-9, th = Math.min(reach, Math.atan2(s, dot(v, F)));
+      const r = lensR(th) * focal, ang = Math.atan2(-y, x);
+      if (!last) c.moveTo(W / 2 + r * x / s, H / 2 - r * y / s);
+      else {
+        // near the rim a step can swing far around it: follow the rim, not the chord
+        const turn = Math.atan2(Math.sin(ang - last.ang), Math.cos(ang - last.ang));
+        if (th > 1.4 && last.th > 1.4) {
+          const n = Math.ceil(Math.abs(turn) / 0.1);
+          for (let k = 1; k < n; k++) {
+            const a = last.ang + turn * k / n, q = lerp(last.r, r, k / n);
+            c.lineTo(W / 2 + q * Math.cos(a), H / 2 + q * Math.sin(a));
+          }
+        }
+        c.lineTo(W / 2 + r * x / s, H / 2 - r * y / s);
+      }
+      last = { ang, th, r };
+      d += curve === 1 && Math.abs(d) > 1760 ? 40 : arr ? fine : 20;   // behind you, a rough line will do
     }
-    if (first) return;
-    c.lineTo(lastX, 1e5);
-    c.lineTo(firstX, 1e5);
     c.closePath();
+    // The point straight behind you lies outside the ring. If that is ground, so is the outside.
+    if (-cam.pitch < altAt(cam.yaw + Math.PI) * DEG) {
+      const far = Math.max(rim, W + H) * 1.2;
+      c.moveTo(W / 2 + far, H / 2);
+      c.arc(W / 2, H / 2, far, 0, TAU);
+    }
     c.fillStyle = color;
-    c.fill();
+    c.fill('evenodd');
   }
 
   function renderFg() {
     const c = fgx;
     c.setTransform(1, 0, 0, 1, 0, 0);
     c.clearRect(0, 0, fg.width, fg.height);
+    if (!S.landscape) return;
     c.setTransform(DPR, 0, 0, DPR, 0, 0);
+    if (skyLive()) { fillLayer(c, scenery.dry ? Land.terrDry : Land.terr, '#000'); return; }   // only its outline is needed
     const col = skyColors();
     const haze = mix(col.hor, col.dome, 0.4);
-    fillLayer(c, far, rgb(mix(haze, col.ground, 0.6)));
-    fillLayer(c, mid, rgb(mix(haze, col.ground, 0.83)));
-    fillLayer(c, near, rgb(col.ground));
+    fillLayer(c, scenery.dry ? Land.mesa : far, rgb(mix(haze, col.ground, 0.6)));
+    fillLayer(c, scenery.dry ? Land.flat : mid, rgb(mix(haze, col.ground, 0.83)));
+    fillLayer(c, scenery.dry ? Land.flat : near, rgb(col.ground));
   }
 
-  // Faint compass points on the horizon, just above the landscape.
+  // Faint compass points on the horizon, just above the landscape. Without the landscape a thin line
+  // marks where the horizon runs.
   function drawCardinals() {
     if (!S.cardinals) return;
     ctx.save();
     ctx.textAlign = 'center';
     const a0 = 0.32 + 0.3 * dayF;
+    if (!S.landscape) {
+      ctx.strokeStyle = 'rgba(155,215,255,0.28)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (let a = 0; a < 360; a += 5) arcTo(ctx, dir(a * DEG, 0), dir((a + 5) * DEG, 0));
+      ctx.stroke();
+    }
+    const lift = 15 / (focal * DEG);   // degrees: clear of the skyline however small the sky is drawn
+    if (curve < 1) ctx.textBaseline = 'middle';
     for (let i = 0; i < 8; i++) {
       const az = i * 45 * DEG, major = i % 2 === 0;
-      const p = project(dir(az, (terrainAt(az) + (major ? 1.6 : 1.3)) * DEG));
+      const p = project(dir(az, (Math.max(0, terrainAt(az)) + Math.max(major ? 1.6 : 1.3, curve < 1 ? lift : 0)) * DEG));
       if (!p || !onScreen(p, 20)) continue;
       ctx.font = `${major ? 600 : 500} ${major ? 13 : 11}px Inter, system-ui, sans-serif`;
       ctx.fillStyle = i === 0 ? `rgba(155,215,255,${a0 + 0.15})` : `rgba(210,222,240,${a0})`;
@@ -860,7 +968,9 @@
         const b = Math.max(lit * soft * 0.75, earthshine) * 1.5;
         for (let c = 0; c < 3; c++) o[idx + c] = Math.min(255, data[t + c] * b * tint[c]);
         // a slightly soft limb for antialiasing
-        o[idx + 3] = 255 * Math.min(1, (1 - Math.sqrt(rr)) * n * 0.5);
+        // The dark side is no darker than the sky in front of it, so there the disc thins out.
+        const shine = Math.min(1, Math.max(o[idx], o[idx + 1], o[idx + 2]) / 60);
+        o[idx + 3] = 255 * Math.min(1, (1 - Math.sqrt(rr)) * n * 0.5) * (0.15 + 0.85 * shine);
       }
     }
     moonDiscCtx.putImageData(out, 0, 0);
@@ -870,7 +980,7 @@
   // The Sun and the Moon, with the Moon's phase and its bright limb turned toward the Sun.
   function drawSunMoon() {
     const pxPerDeg = focal * DEG;
-    if (moonVec[2] > -0.02) {
+    if (moonVec[2] > -0.02 || !S.landscape) {
       const p = project(moonVec);
       if (p && onScreen(p, 60)) {
         const x = p[0], y = p[1], r = Math.max(2.2, 0.259 * pxPerDeg);
@@ -916,14 +1026,15 @@
         ctx.restore();
       }
     }
-    if (sunVec[2] > -0.02) {
+    if (!skyLive() && (sunVec[2] > -0.02 || !S.landscape)) {   // the WebGL sky has its own Sun
       const p = project(sunVec);
       if (p && onScreen(p, 200)) {
         const x = p[0], y = p[1], r = Math.max(3, 0.267 * pxPerDeg);
         ctx.save();
         ctx.globalCompositeOperation = 'lighter';
+        const glare = 0.35 + 0.65 * smooth(-12, 0, sunAltDeg);   // below the horizon there is no air to light up
         for (const [s, a] of [[40, 0.18], [12, 0.45], [4, 0.9]]) {
-          ctx.globalAlpha = a; ctx.drawImage(glow, x - r * s, y - r * s, r * s * 2, r * s * 2);
+          ctx.globalAlpha = a * glare; ctx.drawImage(glow, x - r * s, y - r * s, r * s * 2, r * s * 2);
         }
         ctx.globalAlpha = 1; ctx.fillStyle = 'rgb(255,250,236)';
         ctx.beginPath(); ctx.arc(x, y, r, 0, TAU); ctx.fill();
@@ -958,14 +1069,18 @@
 
   function spawnOne() {
     const sh = SHOWERS[S.shower];
+    if (S.landscape && S.mode === 'view' && cam.pitch + cam.fov * 0.6 < 0) return;   // looking down, past the edge of the sky
+    const sphere = !S.landscape;
     for (let tries = 0; tries < 2500; tries++) {
       // candidate position on the sky
-      const z = Math.random(), ph = Math.random() * TAU, rxy = Math.sqrt(1 - z * z);
+      const z = sphere ? Math.random() * 2 - 1 : Math.random(), ph = Math.random() * TAU, rxy = Math.sqrt(1 - z * z);
       const P = [rxy * Math.cos(ph), rxy * Math.sin(ph), z];
-      const alt = Math.asin(z);
+      // Without the landscape there is no horizon: meteors fall evenly over the whole sphere, each
+      // seen as if it were well up in the sky.
+      const alt = sphere ? 40 * DEG : Math.asin(z);
       const range = slantRange(alt);
       // Low in the sky you look through much more of the meteor layer per patch of sky...
-      if (Math.random() > (range / MAX_RANGE) ** 2) continue;
+      if (!sphere && Math.random() > (range / MAX_RANGE) ** 2) continue;
       if (S.mode === 'view') { const p = project(P); if (!p || !onScreen(p)) continue; }
       // ...but those meteors are farther away and seen through more air.
       const m = sampleMag(sh.r);
@@ -974,7 +1089,7 @@
 
       let rad = radVec, v = sh.v;
       if (S.shower === 'sporadic') {
-        const rz = -0.15 + Math.random() * 1.15, rp = Math.random() * TAU, rr = Math.sqrt(1 - rz * rz);
+        const rz = sphere ? Math.random() * 2 - 1 : -0.15 + Math.random() * 1.15, rp = Math.random() * TAU, rr = Math.sqrt(1 - rz * rz);
         rad = [rr * Math.cos(rp), rr * Math.sin(rp), rz];
         v = 12 + Math.random() * 58;
       }
@@ -1014,7 +1129,7 @@
       });
 
       // Did it land in the view, above the trees, bright enough for this sky?
-      if (mEff <= lmNow && alt > terrainAt(azOf(P)) * DEG) {
+      if (mEff <= lmNow && !behindLand(P)) {
         const p = project(P);
         if (p && onScreen(p)) {
           seen.push(simT); totalSeen++;
@@ -1050,11 +1165,14 @@
   }
 
   let visibleNow = 0;
+  // The light of this frame's fireballs, taken together: where it comes from, its colour and strength.
+  const flare = { dir: [0, 0, 1], col: [0, 0, 0] };
 
   function drawMeteors(dt, pass) {
     const ctx = mx;   // meteors go on their own layer so they can bloom
     ctx.lineCap = 'round';
     let flash = 0;
+    const from = [0, 0, 0], tint = [0, 0, 0];
     visibleNow = 0;
     for (let i = meteors.length - 1; i >= 0; i--) {
       const M = meteors[i];
@@ -1087,16 +1205,31 @@
 
       const sH = M.sA + M.L * p;
       const tailFrac = Math.min(0.85, 0.5 + Math.max(0, 2 - M.m) * 0.06);
-      const sT = Math.max(M.sA, sH - M.L * tailFrac);
+      let sT = Math.max(M.sA, sH - M.L * tailFrac);
       let ph = project(arcPoint(M, sH)); if (!ph) continue;
       const hx = ph[0], hy = ph[1];
       ph = project(arcPoint(M, sT)); if (!ph) continue;
-      const tx = ph[0], ty = ph[1];
+      let tx = ph[0], ty = ph[1];
+      if (curve < 1) {
+        // Near the rim of a fisheye a path bends strongly, but the ribbon is straight: shorten the
+        // tail until the two agree.
+        for (let k = 0; k < 6; k++) {
+          const sM = (sH + sT) / 2, q = project(arcPoint(M, sM));
+          if (q && Math.hypot(q[0] - (hx + tx) / 2, q[1] - (hy + ty) / 2) < 1 + 0.08 * Math.hypot(hx - tx, hy - ty)) break;
+          if (!q) break;
+          sT = sM; tx = q[0]; ty = q[1];
+        }
+        if (acrossRim([hx, hy], [tx, ty])) continue;
+      }
       if ((hx < -60 && tx < -60) || (hx > W + 60 && tx > W + 60) || (hy < -60 && ty < -60) || (hy > H + 60 && ty > H + 60)) continue;
       if (onScreen([hx, hy])) visibleNow++;
 
       const w = Math.min(7, 1.3 + Math.max(0, 3.5 - mNow) * 0.42);
-      if (mNow < -2) flash += Math.pow(10, -0.4 * (mNow + 2)) * 0.01;
+      if (mNow < -2) {
+        const f = Math.pow(10, -0.4 * (mNow + 2)) * 0.01, v = arcPoint(M, sH);
+        flash += f;
+        for (let k = 0; k < 3; k++) { from[k] += v[k] * f; tint[k] += (M.head[k] / 255) ** 2 * f; }
+      }
       if (pass) {
         pass.add(hx, hy, tx, ty, w, a, mNow, M);
         continue;
@@ -1141,10 +1274,11 @@
       ctx.globalAlpha = 1;
 
     }
+    flare.dir = norm(from); flare.col = tint.map(x => Math.min(1.8, x * 0.6));
     return flash;
   }
 
-  function drawTrains(dt) {
+  function drawTrains(dt, pass) {
     const ctx = mx;
     const sc = focal / 900;
     const dark = clamp((lmNow - 3) / 3.5, 0.15, 1);
@@ -1155,11 +1289,25 @@
       const k = T.age / T.life;
       if (k >= 1) { trains[i] = trains[trains.length - 1]; trains.pop(); continue; }
       const a = T.a0 * (1 - k) * (1 - k) * dark;
+      if (pass) {
+        let run = [];
+        const flush = () => { if (run.length > 1) pass.addTrain(run, (1.6 + T.age * 2.4) * Math.max(0.6, sc), mix(toLinear(T.col), [0.45, 0.10, 0.09], k), a * 1.5, T.age, T.seed); run = []; };
+        T.pts.forEach((v, j) => {
+          const p = project(v);
+          if (!p || (run.length && acrossRim(run[run.length - 1], p))) { flush(); if (!p) return; }
+          run.push([p[0] + (Math.sin(j * 0.8 + T.seed + T.age * 0.6) * T.age * 3 + T.wx * T.age) * sc,
+            p[1] + (Math.cos(j * 0.55 + T.seed) * T.age * 2 + T.wy * T.age) * sc]);
+        });
+        flush();
+        continue;
+      }
       ctx.beginPath();
-      let started = false;
+      let started = false, before = null;
       for (let j = 0; j < T.pts.length; j++) {
         const p = project(T.pts[j]);
         if (!p) { started = false; continue; }
+        if (before && acrossRim(before, p)) started = false;
+        before = [p[0], p[1]];
         const x = p[0] + (Math.sin(j * 0.8 + T.seed + T.age * 0.6) * T.age * 3 + T.wx * T.age) * sc;
         const y = p[1] + (Math.cos(j * 0.55 + T.seed) * T.age * 2 + T.wy * T.age) * sc;
         if (started) ctx.lineTo(x, y); else { ctx.moveTo(x, y); started = true; }
@@ -1174,7 +1322,7 @@
 
   function drawBrightStars(t) {
     for (const s of brightStars) {
-      if (s.mEff > lmNow) continue;
+      if (s.mEff > lmNow || (S.landscape && s.v[2] < -0.05)) continue;
       const p = project(s.v);
       if (!p || !onScreen(p, 10)) continue;
       const low = Math.min(1, (s.am - 1) / 4);
@@ -1234,21 +1382,7 @@
       let previous = null;
       for (const [ra, dec] of path) {
         const current = eqToHor(ra * DEG, dec * DEG, lst);
-        if (previous) {
-          // Clip against the camera plane before the perspective divide.
-          let a = previous, b = current;
-          const za = dot(a, F), zb = dot(b, F), near = 0.031;
-          if (za >= near || zb >= near) {
-            if (za < near || zb < near) {
-              const t = (near - za) / (zb - za);
-              const cut = a.map((v, i) => v + t * (b[i] - v));
-              if (za < near) a = cut;
-              else b = cut;
-            }
-            ctx.moveTo(...project(a));
-            ctx.lineTo(...project(b));
-          }
-        }
+        if (previous) arcTo(ctx, previous, current);
         previous = current;
       }
     }
@@ -1266,9 +1400,8 @@
     return `${nf.format(d < 20 ? +d.toFixed(1) : Math.round(d))} light-years`;
   }
   function drawGuide() {
-    guideHits = [];
     const linesVisible = el.showLines.checked;
-    if (!S.guide && !linesVisible) return;
+    if (!S.guide && !linesVisible) { updateCard(); return; }
     const lst = lstNow();
     const narrow = cam.fov < 70 * DEG;
     ctx.save();
@@ -1278,17 +1411,18 @@
     ctx.fillStyle = linesVisible ? 'rgba(185,210,248,0.85)' : 'rgba(155,180,230,0.42)';
     for (const c of (linesVisible ? window.CONSTELLATION_LABELS : INFO.constellations)) {
       const v = eqToHor(c.ra * HR, c.dec * DEG, lst);
-      if (v[2] < 0.03) continue;
-      if (Math.asin(v[2]) <= terrainAt(azOf(v)) * DEG) continue;
+      if (S.landscape && (v[2] < 0.03 || behindLand(v))) continue;
       const p = project(v);
       if (!p || !onScreen(p, -10)) continue;
-      ctx.fillText(c.n.toUpperCase().split('').join('\u200A'), p[0], p[1]);
+      const name = c.n.toUpperCase().split('').join('\u200A');
+      if (curve < 1) placeLabel(name, p[0], p[1]);   // the whole sky at once: leave out names that would overlap
+      else ctx.fillText(name, p[0], p[1]);
     }
-    if (!S.guide) { ctx.restore(); return; }
+    if (!S.guide) { ctx.restore(); updateCard(); return; }
     for (const o of guideItems) {
       const v = eqToHor(o.ra * HR, o.dec * DEG, lst);
       o.v = v;
-      if (v[2] < 0) continue;
+      if (S.landscape && v[2] < 0) continue;
       const p = project(v);
       if (!p || !onScreen(p, 10)) continue;
       const x = p[0], y = p[1];
@@ -1320,7 +1454,7 @@
     return best;
   }
   const skyCard = document.getElementById('skyCard');
-  let cardFor = null;
+  let cardFor = null, cardAt = 0;
   // Objects with a deep-sky photo get an asterisk (deepsky.js loads after this file, so look it up late).
   const hasPhoto = o => !!(window.DeepSkyPhotos && window.DeepSkyPhotos.has(o));
   const PHOTO_NOTE = '* Photo available: zoom in to see it';
@@ -1328,18 +1462,20 @@
   function updateCard() {
     const o = guideHover || guidePinned;
     const h = o && guideHits.find(g => g.o === o);
-    if (!S.guide || !h) { skyCard.hidden = true; cardFor = null; return; }
+    if (!(S.guide || o?.kind === 'planet') || !h) { skyCard.hidden = true; cardFor = null; return; }
+    // a planet's numbers change while time runs fast, so its card is refreshed now and then
+    if (o.kind === 'planet' && S.timeScale > 1 && performance.now() - cardAt > 400) cardFor = null;
     if (cardFor !== o) {
-      cardFor = o;
+      cardFor = o; cardAt = performance.now();
       const v = o.v, alt = Math.asin(clamp(v[2], -1, 1)) / DEG;
       const az = ((Math.atan2(v[0], v[1]) / DEG) + 360) % 360;
-      const where = o.kind === 'deep' ? `${o.s}` : o.c;
+      const where = o.kind === 'deep' ? `${o.s}` : o.kind === 'planet' && o !== theSun ? `${Math.round(o.lit * 100)}% lit` : o.c;
       const cat = window.SkyCategories;
       skyCard.innerHTML = `<div class="head">${cat ? `<img class="preview" alt="" src="${cat.preview(o)}">` : ''}<div>${cat ? `<span class="cat" style="--c:${cat.color(o, 1)}">${cat.CATS[cat.category(o)].label}</span>` : ''}<h2></h2><div class="kind"></div></div></div><dl>
-        <dt>Distance</dt><dd>${fmtLy(o.d)}</dd>
+        <dt>Distance</dt><dd>${o.kind === 'planet' ? fmtAu(o.d) : fmtLy(o.d)}</dd>
         <dt>Brightness</dt><dd>magnitude ${o.m.toFixed(1)}${o.m > lmNow ? ' · too faint for this sky' : ''}</dd>
-        <dt>Position</dt><dd>${Math.round(alt)}° up, ${COMPASS[Math.round(az / 45) % 8]} (${Math.round(az)}°)</dd>
-        </dl><p></p>`;
+        <dt>Position</dt><dd>${Math.abs(Math.round(alt))}° ${alt < 0 ? 'below the horizon' : 'up'}, ${COMPASS[Math.round(az / 45) % 8]} (${Math.round(az)}°)</dd>
+        ${o.kind === 'planet' ? `<dt>${o === theSun ? 'Rise and set' : 'Tonight'}</dt><dd>${riseSet(o)}</dd>` : ''}</dl><p></p>`;
       skyCard.querySelector('h2').textContent = hasPhoto(o) ? `${o.n} *` : o.n;
       const kind = skyCard.querySelector('.kind');
       kind.textContent = `${o.t} · ${where}`;
@@ -1370,6 +1506,249 @@
     if (y + ch > H - 12) y = H - ch - 12;
     skyCard.style.left = `${Math.max(12, x)}px`;
     skyCard.style.top = `${Math.max(12, y)}px`;
+  }
+
+  // ------------------------------------------------------------------ the planets
+  // Guide items that move: ra (hours) and dec (degrees) are refreshed with the clock.
+  const planets = (window.Planets ? window.Planets.list : []).map(p => ({ ...p, body: p, kind: 'planet', t: 'Planet', on: true,
+    ra: 0, dec: 0, m: 0, d: 1, lit: 1, diam: 0, v: [0, 0, 1], track: p.track, tracked: new Map() }));
+  // The Sun joins the list, so it has a path, a card and a search entry too. drawSunMoon() draws it.
+  // Its track covers a whole year: the ecliptic, which the planets keep close to.
+  const theSun = { id: 'sun', n: 'Sun', kind: 'planet', t: 'Star', c: 'Yellow dwarf', on: true, mark: [255, 214, 64],
+    i: 'Our own star. Its path among the stars is the ecliptic; the planets and the Moon never stray far from it.',
+    ra: 0, dec: 0, m: -26.7, d: 1, lit: 1, diam: 0.533, v: [0, 0, 1], track: 183, tracked: new Map() };
+  planets.unshift(theSun);
+  // Where a planet or the Sun stands at a moment: [ra, dec] in radians.
+  const placeAt = (o, ms) => {
+    if (o !== theSun) return window.Planets.radecAt(o.body, ms);
+    const q = sunPos(ms);
+    return [q.ra, q.dec];
+  };
+  let planetsAt = NaN;
+  function updatePlanets() {
+    if (!(Math.abs(clockMs - planetsAt) < 60e3)) {   // a minute moves none of them visibly
+      planetsAt = clockMs;
+      const sp = sunPos(clockMs), g = (357.528 + 0.9856003 * (jdOf(clockMs) - 2451545)) * DEG;
+      theSun.ra = (((sp.ra / HR) % 24) + 24) % 24; theSun.dec = sp.dec / DEG;
+      theSun.d = 1.00014 - 0.01671 * Math.cos(g) - 0.00014 * Math.cos(2 * g);
+      for (const o of planets) {
+        if (o === theSun) continue;
+        const q = window.Planets.at(o.body, clockMs);
+        o.ra = (((q.ra / HR) % 24) + 24) % 24; o.dec = q.dec / DEG;
+        o.d = q.dist; o.m = q.mag; o.lit = q.lit; o.diam = q.diam;
+      }
+    }
+    const lst = lstNow();
+    for (const o of planets) o.v = eqToHor(o.ra * HR, o.dec * DEG, lst);
+  }
+  const fmtAu = d => `${d.toFixed(2)} au (${nf.format(Math.round(d * 149.6))} million km)`;
+  const fmtClock = ms => { const m = localParts(ms).min; return `${p2(Math.floor(m / 60))}:${p2(m % 60)}`; };
+
+  // The light itself: a steady point (planets hardly twinkle), or a small disc once zoomed in far enough.
+  function drawPlanets() {
+    for (const o of planets) {
+      if (o === theSun) continue;
+      const v = o.v;
+      if (S.landscape && v[2] < -0.01) continue;
+      const am = S.landscape ? airmass(Math.asin(clamp(v[2], -1, 1))) : 1;
+      const mEff = o.m + EXT_K * (am - 1), vis = lmNow - mEff;
+      const p = project(v);
+      if (!p || !onScreen(p, 40)) continue;
+      const x = p[0], y = p[1], disc = o.diam / 2 * DEG * focal;
+      if (vis < 0 && disc < 1.5) continue;
+      const red = S.landscape ? reddening(am) : [1, 1, 1];
+      const col = o.rgb.map((c, i) => c * red[i]);
+      const a = disc >= 1.5 ? 1 : clamp(0.35 + vis * 0.2, 0, 1), r = 0.7 + clamp(4 - mEff, 0, 8.5) * 0.3;
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.globalAlpha = a * 0.45;
+      const g = r * 5;
+      ctx.drawImage(glow, x - g, y - g, g * 2, g * 2);
+      if (disc < r) {
+        ctx.globalAlpha = a;
+        ctx.fillStyle = rgb(col);
+        ctx.beginPath(); ctx.arc(x, y, r, 0, TAU); ctx.fill();
+        ctx.globalAlpha = a * 0.6; ctx.fillStyle = '#fff';
+        ctx.beginPath(); ctx.arc(x, y, r * 0.45, 0, TAU); ctx.fill();
+      } else drawPlanetDisc(o, x, y, disc, col);
+      ctx.restore();
+    }
+  }
+  // Screen angle from v toward another direction on the sky.
+  function screenAngle(v, to, x, y) {
+    const c = dot(to, v), t = norm([to[0] - v[0] * c, to[1] - v[1] * c, to[2] - v[2] * c]);
+    const q = project(norm([v[0] + t[0] * 1e-3, v[1] + t[1] * 1e-3, v[2] + t[2] * 1e-3]));
+    return q ? Math.atan2(q[1] - y, q[0] - x) : 0;
+  }
+  function drawPlanetDisc(o, x, y, r, col) {
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = 1;
+    ctx.translate(x, y);
+    const rings = front => {
+      // Saturn's pole (J2000) sets how the rings lie; their opening comes from the ephemeris.
+      const pole = screenAngle(o.v, eqToHor(40.589 * DEG, 83.537 * DEG, lstNow()), x, y);
+      ctx.save();
+      ctx.rotate(pole + Math.PI / 2);
+      ctx.strokeStyle = 'rgba(214,194,150,0.85)';
+      ctx.lineWidth = Math.max(0.8, r * 0.5);
+      ctx.beginPath(); ctx.ellipse(0, 0, r * 1.9, Math.max(0.3, r * 1.9 * (o.body.ringTilt || 0)), 0, front ? 0 : Math.PI, front ? Math.PI : TAU); ctx.stroke();
+      ctx.restore();
+    };
+    if (o.id === 'saturn') rings(false);
+    ctx.save();
+    ctx.rotate(screenAngle(o.v, sunVec, x, y));   // the lit side toward the Sun
+    ctx.fillStyle = 'rgb(14,14,18)';
+    ctx.beginPath(); ctx.arc(0, 0, r, 0, TAU); ctx.fill();
+    const e = (2 * o.lit - 1) * r;
+    ctx.fillStyle = rgb(col);
+    ctx.beginPath();
+    ctx.arc(0, 0, r, -Math.PI / 2, Math.PI / 2);
+    ctx.ellipse(0, 0, Math.max(0.01, Math.abs(e)), r, 0, Math.PI / 2, e >= 0 ? 1.5 * Math.PI : -Math.PI / 2, e < 0);
+    ctx.fill();
+    ctx.restore();
+    if (o.id === 'saturn') rings(true);
+  }
+
+  // A small coloured dot on each planet with a quiet name beside it; pointing at one or picking it
+  // brings it forward. Labels never cover each other: the first one drawn wins.
+  let labelBoxes = [];
+  function placeLabel(text, x, y, pad = 2) {
+    const w = ctx.measureText(text).width / 2 + pad, b = [x - w, y - 11, x + w, y + 3];
+    if (labelBoxes.some(q => b[0] < q[2] && b[2] > q[0] && b[1] < q[3] && b[3] > q[1])) return false;
+    labelBoxes.push(b);
+    ctx.fillText(text, x, y);
+    return true;
+  }
+  function drawPlanetMarks() {
+    if (!S.planets) return;
+    ctx.save();
+    ctx.textAlign = 'center';
+    for (const o of planets) {
+      if (!o.on || behindLand(o.v)) continue;
+      const p = project(o.v);
+      if (!p || !onScreen(p, 10)) continue;
+      const x = p[0], y = p[1], active = o === guideHover || o === guidePinned;
+      const seen = o.m <= lmNow;   // dimmer when too faint to see now
+      labelBoxes.push([x - 5, y - 5, x + 5, y + 5]);
+      const dot = active ? 4 : 3, disc = o.diam / 2 * DEG * focal;   // the globe itself, once zoomed in
+      const r = Math.max(dot, disc * (o.id === 'saturn' ? 2.4 : 1));
+      if (o !== theSun && disc < dot) {
+        ctx.fillStyle = `rgba(${o.mark},${active ? 1 : seen ? 0.9 : 0.5})`;
+        ctx.beginPath(); ctx.arc(x, y, dot, 0, TAU); ctx.fill();
+      }
+      ctx.fillStyle = `rgba(${o.mark},${active ? 1 : seen ? 0.6 : 0.4})`;
+      ctx.font = `${active ? 600 : 400} 11px Inter, system-ui, sans-serif`;
+      placeLabel(o.n, x, y - r - 5) || placeLabel(o.n, x, y + r + 14) || placeLabel(o.n, x, y - r - 19) || placeLabel(o.n, x, y + r + 28);
+      guideHits.push({ o, x, y });
+    }
+    ctx.restore();
+  }
+
+  // Tonight's window: from the local noon before now to the next one.
+  function noonBefore(ms) {
+    const lp = localParts(ms), noon = fromLocal(lp.y, lp.m, lp.d, 720);
+    return ms >= noon ? noon : noon - 86400000;
+  }
+  // A planet's directions every quarter of an hour through that window. It hardly moves among the
+  // stars in a day, so its place is worked out at both ends and blended in between.
+  const DAY_STEPS = 96;
+  function dayArc(o) {
+    const t0 = noonBefore(clockMs), key = `${t0}|${OBS.lat}|${OBS.lon}`;
+    if (o.arcKey === key) return o.arc;
+    const [ra0, dec0] = placeAt(o, t0), [ra1, dec1] = placeAt(o, t0 + 86400000);
+    const dRa = Math.atan2(Math.sin(ra1 - ra0), Math.cos(ra1 - ra0));
+    o.arcKey = key;
+    o.arc = Array.from({ length: DAY_STEPS + 1 }, (_, i) => {
+      const u = i / DAY_STEPS, ms = t0 + u * 86400000;
+      return { ms, v: eqToHor(ra0 + dRa * u, lerp(dec0, dec1, u), gmst(ms) + OBS.lon * DEG) };
+    });
+    return o.arc;
+  }
+  function riseSet(o) {
+    const out = [], arc = dayArc(o), h0 = Math.sin((o === theSun ? -0.83 : -0.57) * DEG);   // refraction, and the Sun's upper edge
+    for (let i = 1; i < arc.length; i++) {
+      const a = arc[i - 1].v[2] - h0, b = arc[i].v[2] - h0;
+      if (a < 0 !== b < 0) out.push(`${b > 0 ? 'rises' : 'sets'} ${fmtClock(lerp(arc[i - 1].ms, arc[i].ms, a / (a - b)))}`);
+    }
+    return out.length ? out.join(', ') : arc[0].v[2] > h0 ? 'up all day' : 'does not rise';
+  }
+
+  function drawPlanetPaths() {
+    if (S.planetPath === 'off' || !planets.length) return;
+    ctx.save();
+    ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    ctx.textAlign = 'center';
+    ctx.font = '400 10.5px Inter, system-ui, sans-serif';
+    // the planet you point at (or picked) goes first, so its labels win too
+    const chosen = guideHover?.kind === 'planet' ? guideHover : guidePinned?.kind === 'planet' ? guidePinned : null;
+    const list = planets.filter(o => o.on).sort((a, b) => (b === chosen) - (a === chosen));
+    for (const o of list) {
+      const dim = chosen && chosen !== o ? 0.45 : 1;
+      if (S.planetPath === 'day') drawDayPath(o, dim); else drawStarPath(o, dim);
+    }
+    ctx.restore();
+  }
+  // Draw a run of points { v, a } as a line whose strength is a (0 hides that stretch).
+  function strokePath(o, pts, width) {
+    let i = 1;
+    while (i < pts.length) {
+      const a = pts[i].a;
+      ctx.beginPath();
+      do { arcTo(ctx, pts[i - 1].v, pts[i].v); i++; } while (i < pts.length && pts[i].a === a);
+      if (a <= 0) continue;
+      ctx.strokeStyle = `rgba(${o.mark},${a})`;
+      ctx.lineWidth = o === theSun ? width * 1.6 : width;   // the Sun's path stands out from the planets'
+      ctx.stroke();
+    }
+  }
+  function tick(o, v, text, a, dot) {
+    const p = project(v);
+    if (!p || !onScreen(p, 4)) return;
+    const x = p[0], y = p[1];
+    ctx.fillStyle = `rgba(${o.mark},${a})`;
+    ctx.beginPath(); ctx.arc(x, y, dot, 0, TAU); ctx.fill();
+    if (text) placeLabel(text, x, y - 7, 6);
+  }
+  function drawDayPath(o, dim) {
+    const arc = dayArc(o);
+    // over the landscape bright, below the horizon (landscape off) faint, behind the landscape hidden
+    const strength = v => behindLand(v) ? 0 : (v[2] < 0 ? 0.22 : 0.6) * dim;
+    strokePath(o, arc.map(q => ({ v: q.v, a: strength(q.v) })), 1.5);
+    const every = focal * DEG * 15 > 70 ? 4 : 8;   // hour marks, or every two hours when small
+    for (let i = 0; i < DAY_STEPS; i += every) {
+      const q = arc[i], a = strength(q.v);
+      if (a > 0) tick(o, q.v, fmtClock(q.ms), Math.min(1, a * 1.5), 2);
+    }
+  }
+  function drawStarPath(o, dim) {
+    // Samples sit at fixed dates, kept from frame to frame, so the line doesn't shiver as time runs.
+    const step = Math.max(1, Math.round(o.track / 90)), day = clockMs / 86400000, lst = lstNow();
+    const from = Math.ceil((day - o.track) / step), to = Math.floor((day + o.track) / step);
+    if (o.tracked.size > 1500) o.tracked.clear();
+    const eq = i => {
+      let q = o.tracked.get(i);
+      if (!q) o.tracked.set(i, q = placeAt(o, i * step * 86400000));
+      return q;
+    };
+    const pts = [];
+    let now = false;
+    const put = (v, past, i) => pts.push({ v, i, a: behindLand(v) ? 0 : (past ? 0.32 : 0.8) * dim });
+    for (let i = from; i <= to; i++) {
+      if (!now && i * step >= day) { now = true; put(o.v, true); }   // the line runs through the planet
+      const [ra, dec] = eq(i);
+      put(eqToHor(ra, dec, lst), i * step < day, i);
+    }
+    strokePath(o, pts, 1.5);
+    // a mark at the first sample of each month
+    let month = -1, at = null;
+    for (const q of pts) {
+      if (q.i === undefined) continue;
+      const d = new Date(q.i * step * 86400000), m = d.getUTCMonth();
+      const p = month >= 0 && m !== month && q.a > 0 ? project(q.v) : null;
+      // slow planets seen small: leave out marks that would run together
+      if (p && !(at && Math.hypot(p[0] - at[0], p[1] - at[1]) < 9) && (at = p.slice())) tick(o, q.v, m ? MONTHS[m] : `Jan ${d.getUTCFullYear()}`, Math.min(1, q.a * 1.4), 2);
+      month = m;
+    }
   }
 
   // Composite the meteor layer with a soft bloom, as bright light scatters in the eye.
@@ -1409,7 +1788,7 @@
         const height = (8 + activity * 16 + 4 * Math.sin(5 * a + phase)) * DEG * appearance.curtainHeight;
         const b = project(dir(pole + a, base))?.slice();
         const t = project(dir(pole + a + 0.045 * fold * appearance.foldDepth, base + height))?.slice();
-        if (b && t && lastBase && lastTop &&
+        if (b && t && lastBase && lastTop && !acrossRim(b, lastBase) && !acrossRim(t, lastTop) && !acrossRim(b, t) &&
             Math.max(b[0], t[0], lastBase[0], lastTop[0]) >= 0 &&
             Math.min(b[0], t[0], lastBase[0], lastTop[0]) <= W) {
           const rays = clamp(0.65 + appearance.rayContrast * (0.22 * Math.sin(61 * a + 3 * fold) + 0.13 * Math.sin(97 * a - phase)), 0, 1);
@@ -1435,10 +1814,17 @@
     ctx.restore();
   }
 
+  // What land.js draws close by and the blast crossing the land; only impact replays have any.
+  const NOTHING_CLOSE = { near: [0, 0, 0, 0], nearB: [0, 1, 0, 0], paint: [0, 0, 0], wood: new Float32Array(24), wave: [0, 1, 1e4, 0], waveB: [0, 0] };
   function renderSky() {
-    const col = skyColors();
+    const col = skyColors(), light = replay?.light || flare;
     sky.render({
-      F, R, U, focal: focal * DPR,
+      width: W, height: H, impact: replay?.impact || null,
+      flashDir: light.dir, flashCol: light.col, pall: replay?.pall || 0, cirrus: replay?.cirrus || 0,
+      ...(replay?.close || NOTHING_CLOSE),
+      scene: [scenery.snow, scenery.dry, scenery.turn, scenery.mist],
+      film: replay?.film ?? 1, grain: 0.012 * (1 - 0.7 * dayF),
+      F, R, U, focal: focal * DPR, curve, land: S.landscape ? 1 : 0,
       lat: LAT, lst: lstNow(), time: simT,
       activity: S.aurora, auroraTime, ...appearance,
       auroraVisibility: S.aurora * (1 - smooth(-16, -3, sunAltDeg)) * (0.3 + 0.7 * smooth(2, 7, S.lm)),
@@ -1466,7 +1852,41 @@
   }
 
   // ------------------------------------------------------------------ loop
-  let last = performance.now(), realT = 0, lastHud = 0;
+  // While a famous impact replays: its place, time and landscape stand in for yours. impacts.js
+  // refreshes `impact` (the volumes to draw), `light`, `film` (exposure) and `pall` every frame.
+  let replay = null;
+  function beginReplay({ site, ms, view, land, cirrus = 0 }) {
+    const before = replay ? replay.before : { obs: { ...OBS }, siteValue: el.site.value, ms: clockMs, speed: S.timeScale,
+      landscape: S.landscape, cam: { ...cam }, land: { ...scenery } };
+    stopFlight();
+    meteors.length = trains.length = 0;
+    replay = { before, impact: null, light: { dir: [0, 0, 1], col: [0, 0, 0] }, film: 1, pall: 0, cirrus };
+    Object.assign(scenery, { snow: 0, dry: 0, mist: 0.2, turn: 0 }, land);
+    setLocation(site, false);
+    el.site.value = 'custom';
+    setClock(ms);
+    setTime(1);
+    S.landscape = true;
+    Object.assign(cam, view);
+    updateCam(); syncFov();
+    return replay;
+  }
+  function endReplay() {
+    if (!replay) return;
+    const b = replay.before;
+    replay = null;
+    Object.assign(scenery, b.land);
+    setLocation(b.obs, false);
+    el.site.value = b.siteValue;
+    setClock(b.ms);
+    setTime(b.speed);
+    S.landscape = b.landscape;
+    Object.assign(cam, b.cam);
+    updateCam(); syncFov(); resetSpawn();
+  }
+
+  const NIGHTLY = 432000;   // the "5 nights / s" speed
+  let last = performance.now(), realT = 0, lastHud = 0, nightDebt = 0;
 
   function frame(now) {
     stepFlight(now);
@@ -1480,17 +1900,26 @@
     // The clock and sky run at the chosen speed. Meteors never run faster than real time:
     // they last a fraction of a second, so fast-forward speeds up only the turning sky.
     const dt = dtReal * Math.min(1, S.timeScale);
-    if (S.timeScale > 0) clockMs += dtReal * S.timeScale * 1000;
+    if (S.timeScale >= NIGHTLY) {
+      // Night by night: whole days at a time, so it stays the same hour and the sky doesn't spin.
+      nightDebt += dtReal * S.timeScale / 86400;
+      const n = Math.floor(nightDebt);
+      nightDebt -= n; clockMs += n * 86400000;
+    } else if (S.timeScale > 0) clockMs += dtReal * S.timeScale * 1000;
     updateLight();
+    updatePlanets();
     if (S.shower !== 'sporadic') radVec = eqToHor(radRa, radDec, lstNow());
-    radFactor = S.shower === 'sporadic' ? 1 : Math.max(0, radVec[2]);
+    radFactor = S.shower === 'sporadic' || !S.landscape ? 1 : Math.max(0, radVec[2]);
 
-    if (dt > 0) {
+    if (dt > 0 && replay) { simT += dt; resetSpawn(); }   // a replay has the sky to itself
+    else if (dt > 0) {
       simT += dt;
       auroraTime += dt * S.auroraSpeed;
       let n = 0;
       // A shower's rate scales with the sine of the radiant's altitude, as in the ZHR.
-      while (nextSpawn <= simT && n < 3000) { if (Math.random() < radFactor) spawnOne(); nextSpawn += expRand(S.rate); n++; }
+      // The rate is for the half of the sky above the horizon; the full sphere has two such halves.
+      const halves = !S.landscape && S.mode === 'sky' ? 2 : 1;
+      while (nextSpawn <= simT && n < 3000) { if (Math.random() < radFactor) for (let h = 0; h < halves; h++) spawnOne(); nextSpawn += expRand(S.rate); n++; }
       if (n >= 3000) resetSpawn();
     }
     const real = skyLive();
@@ -1505,48 +1934,62 @@
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalCompositeOperation = 'source-over';
     ctx.globalAlpha = 1;
-    if (real) {
+    const pass = real ? sky.meteors : null;
+    let flash = 0;
+    if (real) {   // WebGL draws the sky, the meteors and the land; the 2D canvas on top only adds to it
+      drawTrains(dt, pass);
+      flash = drawMeteors(dt, pass);
       renderSky();
       ctx.clearRect(0, 0, canvas.width, canvas.height);
     }
-    ctx.drawImage(bg, 0, 0);
+    if (!real || (S.comet && !replay)) ctx.drawImage(bg, 0, 0);
     ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
     if (!real) {
       ctx.globalCompositeOperation = 'lighter';
       drawBrightStars(realT);
     }
     ctx.globalCompositeOperation = 'source-over';
-    drawConstellationLines();
+    if (!replay) drawConstellationLines();
     if (!real) drawAurora();
+    if (!replay || lmNow > 3) drawPlanets();
     drawSunMoon();
     drawLayers(dt);
 
-    mx.setTransform(1, 0, 0, 1, 0, 0);
-    mx.clearRect(0, 0, ml.width, ml.height);
-    mx.setTransform(DPR, 0, 0, DPR, 0, 0);
-    mx.globalCompositeOperation = 'lighter';
-    drawTrains(dt);
-    const pass = real ? sky.meteors : null;
-    const flash = drawMeteors(dt, pass);
-    pass?.render(W, H);
-    compositeMeteors();
+    if (!real) {
+      mx.setTransform(1, 0, 0, 1, 0, 0);
+      mx.clearRect(0, 0, ml.width, ml.height);
+      mx.setTransform(DPR, 0, 0, DPR, 0, 0);
+      mx.globalCompositeOperation = 'lighter';
+      drawTrains(dt);
+      flash = drawMeteors(dt, null);
+      compositeMeteors();
+    }
 
-    ctx.globalCompositeOperation = 'source-over';
+    // The land hides what stands behind it. In WebGL it is already in the picture below this canvas,
+    // so here its outline is only cut away.
+    ctx.globalCompositeOperation = real ? 'destination-out' : 'source-over';
     ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.drawImage(fg, 0, 0);
+    if (!real || !replay || moonVec[2] > -0.02) ctx.drawImage(fg, 0, 0);
     ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    ctx.globalCompositeOperation = 'source-over';
 
-    if (flash > 0.002) {   // a fireball lights up the whole landscape
+    if (!real && flash > 0.002 && S.landscape) {   // a fireball lights up the whole landscape
       ctx.globalCompositeOperation = 'lighter';
       ctx.fillStyle = `rgba(110,130,160,${Math.min(0.32, flash).toFixed(3)})`;
       ctx.fillRect(0, 0, W, H);
       ctx.globalCompositeOperation = 'source-over';
     }
+    if (replay) { guideHits = []; updateCard(); }
+    else {
     drawCardinals();
     drawRadiant();
+    guideHits = []; labelBoxes = [];
+    drawPlanetMarks();
+    drawPlanetPaths();
     drawGuide();
+    }
 
-    if (now - lastHud > 250) { updateHud(); refreshClockUi(); lastHud = now; }
+    if (now - lastHud > 250) { updateHud(); refreshClockUi(); updateResInfo(); lastHud = now; }
   }
 
   // ------------------------------------------------------------------ UI
@@ -1560,7 +2003,8 @@
     timeSeg: $('timeSeg'), modeSeg: $('modeSeg'), showRadiant: $('showRadiant'), showComet: $('showComet'), showGuide: $('showGuide'),
     site: $('site'), lat: $('lat'), lon: $('lon'), geo: $('geo'), locOut: $('locOut'), siteNote: $('siteNote'),
     date: $('date'), tod: $('tod'), todOut: $('todOut'), now: $('nowBtn'), sunNote: $('sunNote'), hudClock: $('hudClock'),
-    showCardinals: $('showCardinals'), showLines: $('showLines'),
+    showCardinals: $('showCardinals'), showLandscape: $('showLandscape'), showPlanets: $('showPlanets'),
+    pathSeg: $('pathSeg'), planetSeg: $('planetSeg'), pathNote: $('pathNote'), showLines: $('showLines'),
     stSeen: $('stSeen'), stFire: $('stFire'), stNow: $('stNow'), stTime: $('stTime'),
   };
 
@@ -1669,6 +2113,7 @@
   function setClock(ms) {
     clockMs = ms;
     updateLight();
+    updatePlanets();
     if (S.shower !== 'sporadic') radVec = eqToHor(radRa, radDec, lstNow());
     skyDirty = true;
     resetSeen();
@@ -1702,7 +2147,8 @@
     let sub = f.sub;
     if (S.shower !== 'sporadic') {
       const ra = Math.asin(clamp(radVec[2], -1, 1)) / DEG;
-      sub += ra > 0 ? ` · radiant ${Math.round(ra)}° up, ${Math.round(radFactor * 100)}% of the rate reaches you`
+      if (!S.landscape) sub += ` · radiant ${Math.abs(Math.round(ra))}° ${ra < 0 ? 'below the horizon' : 'up'}${S.mode === 'sky' ? ' · as many again below the horizon' : ''}`;
+      else sub += ra > 0 ? ` · radiant ${Math.round(ra)}° up, ${Math.round(radFactor * 100)}% of the rate reaches you`
         : ' · radiant below the horizon, so almost none now';
     }
     el.hudSub.textContent = sub;
@@ -1737,6 +2183,7 @@
     b.type = 'button'; b.className = 'preset'; b.dataset.i = i;
     b.innerHTML = `<b>${pr.label}</b><span>${pr.sub}</span>`;
     b.addEventListener('click', () => {
+      window.famousImpacts?.stop();
       if (pr.lm !== undefined) setLm(pr.lm);
       setShower(pr.shower, { date: HIST_DATES[pr.label] }); setRate(pr.rate);
       setPanel(false);   // starting a scenario hides the panel so the sky is in full view
@@ -1762,8 +2209,11 @@
     refreshRateUi();
   }
   el.lm.addEventListener('input', () => setLm(bortleToLm(+el.lm.value), 'slider'));
-  const syncFov = () => { el.fov.value = Math.round(cam.fov / DEG); el.fovOut.textContent = `${Math.round(cam.fov / DEG)}°`; };
-  el.fov.addEventListener('input', () => { cam.fov = +el.fov.value * DEG; updateCam(); syncFov(); });
+  const syncFov = () => {
+    el.fov.max = Math.ceil(maxFov() / DEG);
+    el.fov.value = Math.round(cam.fov / DEG); el.fovOut.textContent = fovLabel();
+  };
+  el.fov.addEventListener('input', () => { stopFlight(); zoomTo(+el.fov.value * DEG); syncFov(); });
 
   let lastSpeed = 1;
   function setTime(t) {
@@ -1909,6 +2359,57 @@
   });
   el.showRadiant.addEventListener('change', () => { S.showRadiant = el.showRadiant.checked; });
   const setGuide = on => { S.guide = el.showGuide.checked = on; if (!on) guidePinned = guideHover = null; };
+  // The landscape off: nothing hides what is below the horizon, and you can look all the way down.
+  const setLandscape = on => {
+    S.landscape = el.showLandscape.checked = on;
+    stopFlight(); updateCam(); syncFov(); resetSeen();
+  };
+  el.showLandscape.addEventListener('change', () => setLandscape(el.showLandscape.checked));
+  // Zoom out until the whole sky fits: the dome above the landscape, or the full sphere without it.
+  function allSky() {
+    if (tipFor(cam.fov) <= 0) homePitch = cam.pitch;
+    tippedPitch = 90 * DEG;   // so zooming back in tips the view down again
+    const yaw = cam.yaw, fov = S.landscape ? domeFov() : maxFov();
+    flyTo(() => [yaw, 90 * DEG], fov);
+    setPanel(false);
+  }
+  $('allSky').addEventListener('click', allSky);
+  const setPlanets = on => { S.planets = el.showPlanets.checked = on; if (!on && guidePinned?.kind === 'planet') guidePinned = null; };
+  el.showPlanets.addEventListener('change', () => setPlanets(el.showPlanets.checked));
+  const PATH_NOTES = {
+    off: 'Pick a path to see where the planets go. Click a planet for its details.',
+    day: 'The arc of the Sun and each planet across the sky from noon to noon, with the hours along it. Play it at 3600× to watch them rise and set.',
+    stars: 'The way of the Sun (the ecliptic) and each planet among the stars, before (dim) and after now, with the months along it. Play it night by night to see Mars, Jupiter and Saturn stop, loop back and move on.',
+  };
+  function setPath(mode) {
+    S.planetPath = mode; setSeg(el.pathSeg, 'p', mode);
+    el.pathNote.textContent = PATH_NOTES[mode];
+    if (mode !== 'off') setPlanets(true);
+  }
+  // Off -> tonight -> among the stars -> off, with a short message saying which one it is now.
+  const toast = $('toast');
+  let toastTimer = 0;
+  function nextPath() {
+    const modes = ['off', 'day', 'stars'], mode = modes[(modes.indexOf(S.planetPath) + 1) % 3];
+    setPath(mode);
+    toast.textContent = { off: 'Paths off', day: 'Paths: tonight', stars: 'Paths: among the stars' }[mode];
+    toast.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toast.classList.remove('show'), 1600);
+  }
+  el.pathSeg.addEventListener('click', e => { const b = e.target.closest('button'); if (b) setPath(b.dataset.p); });
+  $('playNight').addEventListener('click', () => { setPath('day'); setTime(3600); setPanel(false); });
+  $('playYear').addEventListener('click', () => { setPath('stars'); setTime(NIGHTLY); setPanel(false); });
+  for (const o of planets) {
+    const b = document.createElement('button');
+    b.type = 'button'; b.textContent = o.n; b.style.setProperty('--c', `rgb(${o.mark})`);
+    b.setAttribute('aria-pressed', 'true'); b.className = 'active';
+    b.addEventListener('click', () => {
+      o.on = !o.on; b.classList.toggle('active', o.on); b.setAttribute('aria-pressed', String(o.on));
+      if (guidePinned === o) guidePinned = null;
+    });
+    el.planetSeg.appendChild(b);
+  }
   el.showGuide.addEventListener('change', () => setGuide(el.showGuide.checked));
   const setComet = on => { S.comet = el.showComet.checked = on; skyDirty = true; };
   el.showComet.addEventListener('change', () => setComet(el.showComet.checked));
@@ -1925,7 +2426,7 @@
   });
   const setPanel = open => document.body.classList.toggle('ui-hidden', !open);
   const fold = value => value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
-  const catalogue = [...guideItems, ...INFO.constellations].map(object => {
+  const catalogue = [...planets, ...guideItems, ...INFO.constellations].map(object => {
     const detail = [object.t || 'Constellation', object.s || object.c].filter(Boolean).join(' · ');
     return { object, detail, name: fold(object.n), search: fold([object.n, detail, object.i].join(' ')) };
   });
@@ -1961,15 +2462,15 @@
   function goToObject(object) {
     const v = eqToHor(object.ra * HR, object.dec * DEG, lstNow());
     const altitude = Math.asin(clamp(v[2], -1, 1));
-    if (altitude < 0) {
-      $('gotoStatus').textContent = `${object.n} is ${Math.abs(altitude / DEG).toFixed(1)}° below the horizon at this place and time.`;
+    if (altitude < 0 && S.landscape) {
+      $('gotoStatus').textContent = `${object.n} is ${Math.abs(altitude / DEG).toFixed(1)}° below the horizon at this place and time. Turn the landscape off to see it anyway.`;
       return;
     }
     const photo = window.DeepSkyPhotos?.list.find(p => hasPhoto(object) && (p.code.replace(/\s/g, '') === String(object.s || '').replace(/\s/g, '') || p.name === object.n));
-    const fov = photo ? clamp(Math.max(photo.w, photo.h) * 2.2, MIN_FOV, 60) * DEG : cam.fov;   // close enough to show the photo
+    const fov = photo ? clamp(Math.max(photo.w, photo.h) * 2.2, MIN_FOV, 60) * DEG : Math.min(cam.fov, FLAT_FOV);   // close enough to show the photo
     // The sky turns while we fly, so the target is worked out afresh every frame.
     flyTo(() => { const t = eqToHor(object.ra * HR, object.dec * DEG, lstNow()); return [azOf(t), Math.asin(clamp(t[2], -1, 1))]; }, fov);
-    setGuide(true);
+    if (object.kind === 'planet') { setPlanets(true); if (!object.on) el.planetSeg.children[planets.indexOf(object)].click(); } else setGuide(true);
     guideHover = null;
     guidePinned = object.kind ? object : null;
     $('gotoStatus').textContent = `Viewing ${object.n}.`;
@@ -2049,6 +2550,7 @@
   // ---- looking around
   const pointers = new Map();
   let pinch = null;
+  let twoTap = null;   // two fingers down and still: a tap with both switches the paths
   // A double-click / double-tap toggles the sky guide. Turning it on opens the card of whatever is
   // under the finger; the guide's hit list is built while drawing, so if it was off, wait two frames
   // for it before picking the object.
@@ -2086,7 +2588,7 @@
     }
     if ((e.shiftKey || e.altKey) && S.shower !== 'sporadic') {
       const v = unproject(e.clientX, e.clientY);
-      v[2] = Math.max(0, v[2]);
+      if (S.landscape) v[2] = Math.max(0, v[2]);
       [radRa, radDec] = horToEq(norm(v), lstNow());
       radVec = eqToHor(radRa, radDec, lstNow());
       S.showRadiant = el.showRadiant.checked = true;
@@ -2099,12 +2601,14 @@
       const [a, b] = [...pointers.values()];
       pinch = { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, fov: cam.fov };
       cancelLongPress();
-    }
+      pointers.forEach(p => { p.held = true; });   // lifting the last finger is not a tap of its own
+      twoTap = { t: e.timeStamp };   // when it happened, however late a busy page hears of it
+    } else twoTap = null;
   });
   canvas.addEventListener('pointermove', e => {
     const prev = pointers.get(e.pointerId);
     if (!prev) {
-      if (S.guide && e.pointerType === 'mouse') {
+      if ((S.guide || S.planets) && e.pointerType === 'mouse') {
         const o = guideAt(e.clientX, e.clientY);
         if (o) { clearTimeout(hoverOff); if (o !== guideHover) { guideHover = o; canvas.style.cursor = 'pointer'; } }
         else if (guideHover) leaveHover();
@@ -2118,10 +2622,15 @@
       updateCam();
     }
     prev.x = e.clientX; prev.y = e.clientY;
+    if (twoTap) {   // a small wobble is still a tap; more starts a pinch from here
+      if (Math.hypot(e.clientX - prev.x0, e.clientY - prev.y0) < 12) return;
+      twoTap = null;
+      const [a, b] = [...pointers.values()];
+      if (pinch && b) pinch = { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, fov: cam.fov };
+    }
     if (pointers.size === 2 && pinch) {
       const [a, b] = [...pointers.values()];
-      cam.fov = pinch.fov * pinch.d / (Math.hypot(a.x - b.x, a.y - b.y) || 1);
-      updateCam(); syncFov();
+      zoomTo(pinch.fov * pinch.d / (Math.hypot(a.x - b.x, a.y - b.y) || 1)); syncFov();
     }
   });
   const endPointer = e => {
@@ -2136,11 +2645,13 @@
         else guideOnAt(e.clientX, e.clientY);
       } else {
         lastTap = { t: now, x: e.clientX, y: e.clientY };
-        if (S.guide) guidePinned = guideAt(e.clientX, e.clientY);
+        if (S.guide || S.planets) guidePinned = guideAt(e.clientX, e.clientY);
       }
     }
     pointers.delete(e.pointerId);
     if (pointers.size < 2) pinch = null;
+    if (twoTap && (e.type !== 'pointerup' || e.timeStamp - twoTap.t > 450)) twoTap = null;
+    if (twoTap && !pointers.size) { twoTap = null; nextPath(); }
     if (!pointers.size) canvas.classList.remove('dragging');
   };
   canvas.addEventListener('pointerup', endPointer);
@@ -2148,8 +2659,7 @@
   canvas.addEventListener('wheel', e => {
     e.preventDefault();
     stopFlight();
-    cam.fov *= Math.exp(e.deltaY * 0.0012);
-    updateCam(); syncFov();
+    zoomTo(cam.fov * Math.exp(e.deltaY * 0.0012)); syncFov();
   }, { passive: false });
 
   window.addEventListener('keydown', e => {
@@ -2163,6 +2673,10 @@
     else if (k === 'c') setComet(!S.comet);
     else if (k === 'i') setGuide(!S.guide);
     else if (k === 'l') toggleLines();
+    else if (k === 'g') setLandscape(!S.landscape);
+    else if (k === 'p') setPlanets(!S.planets);
+    else if (k === 'a') allSky();
+    else if (k === 'o') nextPath();
     else if (k === 'f') $('fullscreen').click();
     else if (k === 'arrowleft') { cam.yaw -= 5 * DEG; updateCam(); }
     else if (k === 'arrowright') { cam.yaw += 5 * DEG; updateCam(); }
@@ -2174,6 +2688,7 @@
   // handy for poking at the simulation from the browser console
   window.meteorSim = { S, cam, meteors, trains, comet, render, setRate: r => setRate(r), setLm: l => setLm(l),
     project: v => { const p = project(v); return p && [p[0], p[1]]; }, arcPoint,
+    get sky() { return sky; }, scenery,
     get realSky() { return !!(sky && skyReady); }, get skyTexture() { return sky ? sky.textureSize : 0; } };
 
   /* ------------------------------------------------------------------ window.MeteorSim
@@ -2186,12 +2701,15 @@
    *   getPollution()  -> { bortle (1..9), sqm (night sky from light pollution, mag/arcsec²),
    *                        lm (limiting magnitude from light pollution alone), sqmNow, lmNow (including
    *                        twilight and moonlight), t (0..1 light-pollution strength), day (0..1 daylight) }
-   *   getView()       -> { yaw (azimuth of view centre), pitch, fov, width, height (CSS px), focal (px/tan) }
+   *   getView()       -> { yaw (azimuth of view centre), pitch, fov, width, height (CSS px), focal (px/rad at
+   *                        the centre), curve (1 = rectilinear, less = fisheye, see `curve` above) }
    *   eqToHor(ra, dec[, lst]) -> vector      horToEq(vec[, lst]) -> [ra, dec]
    *   dir(az, alt) -> vector                 azAlt(vec) -> [az, alt]
    *   project(vec) -> [x, y] in CSS px, or null if behind the camera     unproject(x, y) -> vector
    *   projectAzAlt(azDeg, altDeg) -> [x, y] | null
-   *   terrainAlt(az) -> altitude of the landscape's skyline at that azimuth, degrees
+   *   terrainAlt(az) -> altitude of the landscape's skyline at that azimuth, degrees (-90 with it turned off)
+   *   limitFov(deg)  -> keep the view no wider than this (null = no limit). Up to 100 it is rectilinear.
+   *   planets        -> the Sun and the planets now: { id, n, ra (hours), dec (degrees), m, d (au), v (vector) }
    *   addLayer(fn)    -> remove(). fn(ctx, dt, MeteorSim) runs every frame with the main 2D context
    *                      (transform set to CSS pixels), after the sky, Sun and Moon and before the meteors
    *                      and the landscape. dt is simulated seconds since the last frame (meteor clock).
@@ -2215,7 +2733,14 @@
       return { bortle: lmToBortle(S.lm), sqm: lmToSqm(S.lm), lm: S.lm, sqmNow, lmNow,
         t: clamp((6.6 - S.lm) / 3.4, 0, 1), day: dayF };
     },
-    getView: () => ({ yaw: cam.yaw, pitch: cam.pitch, fov: cam.fov, width: W, height: H, focal }),
+    getView: () => ({ yaw: cam.yaw, pitch: cam.pitch, fov: cam.fov, width: W, height: H, focal, curve }),
+    get planets() { return planets; },
+    beginReplay, endReplay, sunAltAt: (ms, lat, lon) => { const l = [LAT, OBS.lon]; LAT = lat * DEG; OBS.lon = lon; const a = sunAltAt(ms); [LAT, OBS.lon] = l; return a; },
+    limitFov(deg) {
+      fovLimit = deg ? deg * DEG : 0;
+      if (cam.fov > maxFov()) { stopFlight(); cam.pitch = Math.min(cam.pitch, homePitch, 40 * DEG); }
+      updateCam(); syncFov();
+    },
     eqToHor: (ra, dec, lst = lstNow()) => eqToHor(ra, dec, lst),
     horToEq: (v, lst = lstNow()) => horToEq(v, lst),
     dir, azAlt: v => [azOf(v), Math.asin(clamp(v[2], -1, 1))],
@@ -2237,6 +2762,7 @@
   syncFov();
   setTime(1);
   setSeg(el.modeSeg, 'm', S.mode);
+  setPath(S.planetPath);
   setShower(S.shower);
   setRate(S.rate);
   requestAnimationFrame(t => { last = t; requestAnimationFrame(frame); });
